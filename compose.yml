@@ -1,0 +1,83 @@
+# /opt/memories/compose.yml
+#
+#   data/    SQLite database, people names, tokens  (BACK THIS UP)
+#   cache/   thumbnails, story clips                (can be rebuilt)
+#   models/  ONNX models                            (scripts/fetch_models.sh)
+#
+# Seafile keeps running in its own compose project. The proxy below sends /
+# to Seafile and /memories/ to this service.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-memories: &memories
+  build: .
+  image: memories:1.0.0
+  restart: unless-stopped
+  env_file: .env              # chmod 600 .env  (holds MEMORIES_SECRET_KEY)
+  volumes:
+    - ./data:/opt/memories/data
+    - ./cache:/opt/memories/cache
+    - ./models:/opt/memories/models:ro
+    - ${BACKUP_PATH:-./backup}:/backup
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  logging: *logging
+
+services:
+  api:
+    <<: *memories
+    command: ["api"]
+    environment:
+      THUMB_ACCEL: "1"        # thumbnails are served by Caddy straight from disk
+      AI_THREADS: "2"
+    # Interactive API on the two Cortex-A76 cores. Check the numbers with `lscpu -e`
+    # (the cores with the highest MAXMHZ) and adjust.
+    cpuset: "6,7"
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=5)"]
+      interval: 30s
+      start_period: 60s
+      timeout: 10s
+      retries: 3
+
+  worker:
+    <<: *memories
+    command: ["worker"]
+    environment:
+      AI_THREADS: "3"
+    # The batch worker gets its own limits so it can never starve Seafile.
+    cpuset: "0-5"
+    cpus: "3"
+    mem_limit: 4g
+    depends_on:
+      api:
+        condition: service_healthy   # the API runs the database migrations first
+
+  proxy:
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    ports:
+      - "443:443"
+      - "80:80"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-pi.your-tailnet.ts.net}
+      SEAFILE_UPSTREAM: ${SEAFILE_UPSTREAM:-host.docker.internal:8080}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./cache:/srv/memories-cache:ro
+      - caddy-data:/data
+      # Lets Caddy get the HTTPS certificate for *.ts.net names from Tailscale.
+      - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock
+    depends_on:
+      - api
+    logging: *logging
+
+volumes:
+  caddy-data:

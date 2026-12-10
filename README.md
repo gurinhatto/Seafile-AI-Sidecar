@@ -1,0 +1,134 @@
+# Seafile AI Photos: Memories service (the sidecar)
+
+A small backend that runs next to a self-hosted Seafile on the Orange Pi 4 Pro.
+It indexes photos and videos, runs the AI models on the Pi's CPU, and exposes the
+photo API that powers the OneDrive-style mobile app: timeline, On this day,
+months and years, places, search by meaning, people and stories.
+
+Built from the Notion page *Seafile AI Photos: Project Guide* (Phases 1 to 4 and 6;
+Phase 0 is Pi setup, and Phase 5, the NPU, has a switch that falls back to the CPU).
+
+```
+Phone app --HTTPS over Tailscale--> Caddy on the Pi
+                                     |-- /            -> Seafile (unchanged)
+                                     |-- /memories/*  -> api (FastAPI)  --+-- SQLite (WAL): metadata, vectors, people
+                                                         worker ----------+-- cache/: thumbnails, story videos
+```
+
+- Seafile stays the source of truth. The service only reads files through the
+  Seafile web API and never writes to Seafile.
+- No accounts of its own: users sign in with their Seafile username and password
+  (plus the 2FA code) and the service uses the Seafile token.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `memories/auth.py`, `seafile.py`, `crypto.py` | Seafile-token login, token check (cached for 5 min), encrypted token storage |
+| `memories/indexer/` | Crawler (change detection by head commit, size and mtime), metadata and date rules, thumbnails, offline places |
+| `memories/timeline.py` | Timeline (keyset paging, bursts), On this day, years, months, days, places |
+| `memories/ai/` | MobileCLIP search and tags, SCRFD + ArcFace faces, HDBSCAN people, the job queue |
+| `memories/stories/` | Story finders (On this day, trip, event, person, best of, throwback), best-photo picking, ffmpeg video |
+| `memories/api/` | HTTP routes under `/memories/v1` |
+| `memories/worker.py` | Background loop: crawl, index, AI, nightly tasks, renders |
+| `memories/ops.py` | `/health`, backups, alerts |
+| `migrations/` | Alembic migrations (the schema) |
+| `compose.yml`, `Dockerfile`, `deploy/Caddyfile` | Deployment on the Pi |
+| `scripts/` | GeoNames download, model download, backup, benchmark |
+
+## Deploy on the Pi
+
+Do Phase 0 first: check storage health, set up Docker and Tailscale, and know your Seafile version.
+
+```bash
+sudo mkdir -p /opt/memories && sudo chown $USER /opt/memories
+cp -r . /opt/memories && cd /opt/memories
+cp .env.example .env && chmod 600 .env      # then fill it in
+python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"  # -> MEMORIES_SECRET_KEY
+
+./scripts/download_geonames.sh ./data/geonames   # offline place names (Phase 1)
+./scripts/fetch_models.sh ./models               # AI models (Phase 3), read the licences
+
+lscpu -e                                         # find the A76 cores, fix cpuset in compose.yml
+docker compose up -d --build
+curl -s https://YOUR-PI.ts.net/health | python3 -m json.tool
+```
+
+Important settings in `.env`:
+
+- `SEAFILE_URL` must be the address the phone uses and match Seafile's `SERVICE_URL`.
+  Download links from Seafile start with it, and the worker rewrites them to
+  `SEAFILE_INTERNAL_URL` to download from inside Docker.
+- `DEFAULT_TZ`: your home time zone. It is used for videos that only store UTC and
+  for files that have no date except their mtime.
+- Without model files the service still works (Phases 1 and 2); the AI stages switch
+  on when the models appear and the containers restart.
+
+The first sign-in starts indexing: the worker crawls every 10 minutes, or right away
+after `POST /memories/v1/crawl`.
+
+## API (all under `/memories/v1`, all need `Authorization: Token <seafile token>`)
+
+| Endpoint | Returns |
+| --- | --- |
+| `POST /auth/login` | `{server?, username, password, otp?}` gives `{token, email, name}`. If 2FA is on and no code was sent: 401 `otp_required` |
+| `POST /auth/logout` | Forgets the stored token |
+| `GET /auth/me`, `GET /status` | Who am I, and indexing progress, libraries, `needs_login` |
+| `POST /crawl` | Crawl my libraries now |
+| `GET /timeline?cursor=&limit=` | Newest first, grouped by day, bursts stacked, keyset cursor |
+| `GET /on-this-day?date=` | Earlier years on this day (±3 days if empty, 29 Feb on 28 Feb, small years skipped) |
+| `GET /years`, `/months?year=`, `/days?month=`, `/places` | Counts and cover photos |
+| `GET /media/{id}` | Metadata, tags, faces. `date_is_guess` is true when the date came from the filename or mtime |
+| `GET /media/{id}/thumb?size=256\|1024` | WebP thumbnail (served from disk by Caddy) |
+| `GET /media/{id}/original` | 302 to Seafile's download link |
+| `GET /search?q=&year=&place=&person=&kind=&tag=` | Search by meaning |
+| `GET /tags` | Automatic tags with counts |
+| `GET /people`, `PATCH /people/{id}` | List; rename, hide, or `merge_into` another person |
+| `GET /people/{id}/media`, `DELETE /people/{id}/faces/{face}` | A person's photos; "not this person" |
+| `GET /faces/{id}/thumb` | Face crop |
+| `GET /stories?date=`, `GET /stories/{id}` | Stories as data: `{id, type, title, items: [{media_id, duration, caption}], cover}` |
+| `POST /stories/{id}/hide` | Dismiss a story, or with `{media_id}` one photo from all stories |
+| `POST /stories/{id}/render`, `GET /stories/{id}/video` | Optional 1080x1920 H.264 video |
+| `GET /health` (no auth) | Database, Seafile, worker, queue, disk, CPU temperature |
+
+Interactive docs: `/memories/v1/docs`.
+
+## Operations (Phase 6)
+
+- **Backups**: the worker writes `memories-YYYY-MM-DD.db` to `BACKUP_PATH` every night
+  and keeps 14 days. People names, merges and dismissed stories exist only there, so
+  put backups on another disk. `scripts/backup.sh` does the same from cron. Test a restore once.
+- **Re-login**: if Seafile rejects a stored token (401), the token is deleted, the user
+  is marked `needs_login` and their indexing pauses until they sign in again.
+- **Seafile down**: tokens seen before still work from the local data, and responses
+  carry `X-Seafile-Unreachable: 1`.
+- **Disk full**: indexing pauses below `MIN_FREE_DISK_GB`. Alerts go to the log and to
+  `ALERT_WEBHOOK_URL` when the disk is over 85% or jobs are stuck.
+- **Restarts**: jobs left running go back to pending; finished work never repeats.
+- Tokens and passwords are never logged; access logs are off.
+
+## Phase 3 step 0: benchmark first
+
+```bash
+docker compose run --rm --entrypoint python worker scripts/benchmark.py /path/to/50-photos --library 40000
+```
+
+## Tests
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
+```
+
+The tests use a fake Seafile and cover login (2FA, rate limit, revoked tokens,
+Seafile down), crawl and index (encrypted libraries skipped, change detection,
+renames, duplicates), **user A can never read user B's media**, On this day rules,
+paging, people clustering and fixes, search, and stories.
+
+## Not done yet
+
+- OCR stage (PP-OCR): the job queue has room for it, but no model code yet.
+- SSO login (Shibboleth/OAuth): the guide leaves it for later; check the endpoints on your Seafile version.
+- NPU (Phase 5): `ACCEL=npu` only logs a warning and uses the CPU until a vendor backend is added.
+- Check on your Seafile version: `head_commit_id` in `/api2/repos/` (the crawler falls back
+  to the library's mtime and size) and the recursive directory listing (falls back to walking folders).

@@ -1,0 +1,10 @@
+.env
+.git
+data
+cache
+models
+backup
+tests
+**/__pycache__
+.pytest_cache
+.mcp.json

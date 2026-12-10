@@ -1,0 +1,27 @@
+# One reverse proxy in front: / -> Seafile, /memories/ -> Memories service.
+# Reach it only over Tailscale; do not forward ports from the internet.
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	handle /memories/* {
+		reverse_proxy api:8000 {
+			# The API checks the token and ownership, then answers with
+			# X-Accel-Redirect; Caddy serves the thumbnail from disk.
+			@accel header X-Accel-Redirect *
+			handle_response @accel {
+				root * /srv/memories-cache
+				rewrite * {rp.header.X-Accel-Redirect}
+				header Cache-Control "private, max-age=31536000, immutable"
+				file_server
+			}
+		}
+	}
+
+	handle /health {
+		reverse_proxy api:8000
+	}
+
+	handle {
+		reverse_proxy {$SEAFILE_UPSTREAM}
+	}
+}

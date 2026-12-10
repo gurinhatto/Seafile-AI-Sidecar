@@ -1,0 +1,431 @@
+"""Phase 4: find stories for a date and pick their best photos.
+
+A story is data; the app plays it. Story ids are stable (derived from what the
+story is about, not from the day it is shown), so a dismissed story stays
+dismissed when it would show again on a later day.
+"""
+
+from __future__ import annotations
+
+import calendar
+import hashlib
+import json
+import logging
+import math
+import sqlite3
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Any
+
+import numpy as np
+
+from ..ai.tags import HIDE_FROM_STORIES
+from ..db import now, transaction
+from ..indexer.geo import haversine_km
+from ..indexer.thumbs import hamming
+from ..timeline import VISIBLE
+
+log = logging.getLogger(__name__)
+
+TRIP_KM = 50.0
+EVENT_GAP_HOURS = 3
+EVENT_MIN_PHOTOS = 15
+EVENT_KM = 10.0
+NEAR_DUP_COSINE = 0.95
+NEAR_DUP_PHASH = 6
+PHOTO_SECONDS = 3.0
+VIDEO_MAX_SECONDS = 6.0
+
+
+@dataclass
+class Cand:
+    id: int
+    taken: datetime
+    kind: str
+    lat: float | None
+    lon: float | None
+    place: str | None
+    sharpness: float
+    brightness: float
+    phash: int | None
+    duration: float | None
+    aesthetic: float | None
+    face_area: float
+    vec: np.ndarray | None
+    score: float = 0.0
+
+
+@dataclass
+class Story:
+    type: str
+    key: str
+    title: str
+    subtitle: str | None
+    items: list[Cand]
+    weight: float = 1.0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def id_for(self, user_id: int) -> str:
+        return "story_" + hashlib.sha1(f"{user_id}:{self.type}:{self.key}".encode()).hexdigest()[:12]
+
+
+# -- candidates --------------------------------------------------------------
+
+
+def candidates(conn: sqlite3.Connection, user_id: int, where: str = "1", params: tuple = ()) -> list[Cand]:
+    hide = ",".join(f"'{t}'" for t in sorted(HIDE_FROM_STORIES))
+    rows = conn.execute(
+        f"""
+        SELECT m.id, m.taken_local, m.kind, m.lat, m.lon, m.place, m.sharpness, m.brightness, m.phash, m.duration,
+               e.aesthetic, e.vec,
+               (SELECT MAX(f.w * f.h) FROM faces f WHERE f.media_id = m.id AND f.removed = 0) AS face_area
+        FROM media m LEFT JOIN embeddings e ON e.media_id = m.id
+        WHERE m.user_id = ? AND {VISIBLE} AND m.is_screenshot = 0
+          AND NOT EXISTS (SELECT 1 FROM story_hidden_media h WHERE h.user_id = m.user_id AND h.media_id = m.id)
+          AND NOT EXISTS (SELECT 1 FROM tags t WHERE t.media_id = m.id AND t.label IN ({hide}) AND t.score >= 0.4)
+          AND ({where})
+        ORDER BY m.taken_local
+        """,
+        (user_id, *params),
+    ).fetchall()
+    return [
+        Cand(
+            r["id"], datetime.fromisoformat(r["taken_local"]), r["kind"], r["lat"], r["lon"], r["place"],
+            r["sharpness"] or 0.0, r["brightness"] if r["brightness"] is not None else 0.5, r["phash"],
+            r["duration"], r["aesthetic"], r["face_area"] or 0.0,
+            np.frombuffer(r["vec"], dtype=np.float16).astype(np.float32) if r["vec"] else None,
+        )
+        for r in rows
+    ]
+
+
+# -- picking the best photos ------------------------------------------------------
+
+
+def score(c: Cand) -> float:
+    sharp = min(1.0, math.log1p(c.sharpness) / math.log1p(1500.0))
+    exposure = max(0.0, 1.0 - abs(c.brightness - 0.5) * 2.2)
+    faces = 0.0 if c.face_area <= 0 else (1.0 if c.face_area >= 0.01 else 0.4)
+    aesthetic = 0.5 if c.aesthetic is None else 1 / (1 + math.exp(-c.aesthetic * 40))
+    bonus = 0.1 if c.kind == "video" else 0.0
+    return 0.30 * sharp + 0.20 * exposure + 0.20 * faces + 0.30 * aesthetic + bonus
+
+
+def _near_dup(a: Cand, b: Cand) -> bool:
+    if a.vec is not None and b.vec is not None:
+        return float(a.vec @ b.vec) > NEAR_DUP_COSINE
+    if a.phash is not None and b.phash is not None:
+        return hamming(a.phash, b.phash) <= NEAR_DUP_PHASH
+    return False
+
+
+def pick_best(cands: list[Cand], n_min: int = 8, n_max: int = 20) -> list[Cand]:
+    if len(cands) < n_min:
+        return []
+    for c in cands:
+        c.score = score(c)
+    # Near duplicates: keep the sharper / better one.
+    kept: list[Cand] = []
+    for c in sorted(cands, key=lambda c: (-c.sharpness, -c.score)):
+        if not any(_near_dup(c, k) for k in kept[-200:]):
+            kept.append(c)
+    if len(kept) < n_min:
+        return []
+    kept.sort(key=lambda c: c.taken)
+    if len(kept) <= n_max:
+        return kept
+    # Cover different moments: best of each time slice, then fill with the best left.
+    chosen: dict[int, Cand] = {}
+    for b in np.array_split(np.arange(len(kept)), n_max):
+        if len(b):
+            best = max((kept[i] for i in b), key=lambda c: c.score)
+            chosen[best.id] = best
+    for c in sorted(kept, key=lambda c: -c.score):
+        if len(chosen) >= n_max:
+            break
+        chosen.setdefault(c.id, c)
+    return sorted(chosen.values(), key=lambda c: c.taken)
+
+
+# -- home and trips -----------------------------------------------------------------
+
+
+def compute_home(conn: sqlite3.Connection, user_id: int) -> tuple[float, float] | None:
+    """The place where most photos are taken at night."""
+    rows = conn.execute(
+        f"""SELECT ROUND(m.lat, 1) AS la, ROUND(m.lon, 1) AS lo, COUNT(*) AS n FROM media m
+            WHERE m.user_id = ? AND {VISIBLE} AND m.lat IS NOT NULL
+              AND (CAST(substr(m.taken_local, 12, 2) AS INTEGER) >= 20 OR CAST(substr(m.taken_local, 12, 2) AS INTEGER) < 6)
+            GROUP BY la, lo ORDER BY n DESC LIMIT 1""",
+        (user_id,),
+    ).fetchone()
+    if not rows:
+        rows = conn.execute(
+            f"""SELECT ROUND(m.lat, 1) AS la, ROUND(m.lon, 1) AS lo, COUNT(*) AS n FROM media m
+                WHERE m.user_id = ? AND {VISIBLE} AND m.lat IS NOT NULL GROUP BY la, lo ORDER BY n DESC LIMIT 1""",
+            (user_id,),
+        ).fetchone()
+    if not rows:
+        return None
+    conn.execute("UPDATE users SET home_lat = ?, home_lon = ? WHERE id = ?", (rows["la"], rows["lo"], user_id))
+    return rows["la"], rows["lo"]
+
+
+@dataclass
+class Trip:
+    start: date
+    end: date
+    place: str
+
+
+def find_trips(conn: sqlite3.Connection, user_id: int, home: tuple[float, float]) -> list[Trip]:
+    rows = conn.execute(
+        f"""SELECT substr(m.taken_local, 1, 10) AS d, m.lat, m.lon, m.place FROM media m
+            WHERE m.user_id = ? AND {VISIBLE} AND m.lat IS NOT NULL ORDER BY m.taken_local""",
+        (user_id,),
+    ).fetchall()
+    by_day: dict[str, list[sqlite3.Row]] = {}
+    for r in rows:
+        by_day.setdefault(r["d"], []).append(r)
+    away: dict[date, Counter] = {}
+    for d, rs in by_day.items():
+        dists = sorted(haversine_km(home[0], home[1], r["lat"], r["lon"]) for r in rs)
+        if dists[len(dists) // 2] > TRIP_KM:
+            away[date.fromisoformat(d)] = Counter(r["place"] for r in rs if r["place"])
+    trips: list[Trip] = []
+    days = sorted(away)
+    i = 0
+    while i < len(days):
+        j = i
+        # Consecutive away days; a single day with no GPS photos does not end a trip.
+        while j + 1 < len(days) and (days[j + 1] - days[j]).days <= 2:
+            j += 1
+        if (days[j] - days[i]).days >= 1:
+            places = sum((away[d] for d in days[i : j + 1]), Counter())
+            place = places.most_common(1)[0][0] if places else "a trip"
+            trips.append(Trip(days[i], days[j], place))
+        i = j + 1
+    return trips
+
+
+def _city(place: str | None) -> str:
+    return (place or "").split(",")[0].strip() or "Somewhere new"
+
+
+def _trip_title(t: Trip) -> str:
+    city = _city(t.place)
+    if (t.end - t.start).days <= 2 and t.start.weekday() >= 4:
+        return f"Weekend in {city}"
+    return f"{city}, {calendar.month_name[t.start.month]} {t.start.year}"
+
+
+def _years_ago(n: int) -> str:
+    return "1 year ago today" if n == 1 else f"{n} years ago today"
+
+
+def _day_range(start: date, end: date) -> tuple[str, str]:
+    return start.isoformat() + "T00:00:00", end.isoformat() + "T23:59:59"
+
+
+def _rotate(items: list, d: date, salt: str):
+    if not items:
+        return None
+    h = int(hashlib.sha1(f"{d.isoformat()}:{salt}".encode()).hexdigest(), 16)
+    return items[h % len(items)]
+
+
+# -- story finders -------------------------------------------------------------------
+
+
+def stories_on_this_day(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    days = [d.strftime("%m-%d")]
+    if d.month == 2 and d.day == 28 and not calendar.isleap(d.year):
+        days.append("02-29")
+    marks = ",".join("?" * len(days))
+    cands = candidates(
+        conn, user_id, f"substr(m.taken_local, 6, 5) IN ({marks}) AND substr(m.taken_local, 1, 4) < ?",
+        (*days, f"{d.year:04d}"),
+    )
+    by_year: dict[int, list[Cand]] = {}
+    for c in cands:
+        by_year.setdefault(c.taken.year, []).append(c)
+    out = []
+    for year, cs in sorted(by_year.items(), key=lambda kv: -len(kv[1]))[:3]:
+        items = pick_best(cs, n_min=3, n_max=20)
+        if items:
+            n = d.year - year
+            place = Counter(c.place for c in items if c.place).most_common(1)
+            out.append(Story("on_this_day", f"{year}-{d.strftime('%m-%d')}", _years_ago(n),
+                             _city(place[0][0]) if place else f"{calendar.month_name[d.month]} {d.day}, {year}",
+                             items, weight=1.0 + 0.05 * n))
+    return out
+
+
+def stories_trips(conn: sqlite3.Connection, user_id: int, d: date, trips: list[Trip]) -> list[Story]:
+    out = []
+    for t in trips:
+        recent = 1 <= (d - t.end).days <= 3
+        anniversary = t.start.year < d.year and t.start.strftime("%m-%d") == d.strftime("%m-%d")
+        if not (recent or anniversary):
+            continue
+        lo, hi = _day_range(t.start, t.end)
+        items = pick_best(candidates(conn, user_id, "m.taken_local BETWEEN ? AND ?", (lo, hi)))
+        if items:
+            sub = f"{d.year - t.start.year} years ago" if anniversary and d.year - t.start.year > 1 else (
+                "1 year ago" if anniversary else f"{(t.end - t.start).days + 1} days")
+            out.append(Story("trip", f"{t.start}:{t.end}", _trip_title(t), sub, items, weight=1.3))
+    return out
+
+
+def find_events(cands: list[Cand]) -> list[list[Cand]]:
+    events, cur = [], []
+    for c in cands:
+        if cur and (c.taken - cur[-1].taken) > timedelta(hours=EVENT_GAP_HOURS):
+            events.append(cur)
+            cur = []
+        cur.append(c)
+    if cur:
+        events.append(cur)
+    out = []
+    for ev in events:
+        if len(ev) < EVENT_MIN_PHOTOS or (ev[-1].taken - ev[0].taken) > timedelta(hours=12):
+            continue
+        gps = [c for c in ev if c.lat is not None]
+        if len(gps) >= 2:
+            la, lo = float(np.median([c.lat for c in gps])), float(np.median([c.lon for c in gps]))
+            if max(haversine_km(la, lo, c.lat, c.lon) for c in gps) > EVENT_KM:
+                continue
+        out.append(ev)
+    return out
+
+
+def stories_events(conn: sqlite3.Connection, user_id: int, d: date, skip_years: set[int]) -> list[Story]:
+    out = []
+    # Recent events (the last two days) and anniversaries of events on this day.
+    lo, hi = _day_range(d - timedelta(days=2), d - timedelta(days=1))
+    recent = candidates(conn, user_id, "m.taken_local BETWEEN ? AND ?", (lo, hi))
+    ann = candidates(conn, user_id, "substr(m.taken_local, 6, 5) = ? AND substr(m.taken_local, 1, 4) < ?",
+                     (d.strftime("%m-%d"), f"{d.year:04d}"))
+    for ev in find_events(recent) + [e for e in find_events(ann) if e[0].taken.year not in skip_years]:
+        items = pick_best(ev)
+        if not items:
+            continue
+        start = ev[0].taken
+        place = Counter(c.place for c in ev if c.place).most_common(1)
+        where = _city(place[0][0]) if place else None
+        title = f"{calendar.day_name[start.weekday()]} in {where}" if where else f"{calendar.month_name[start.month]} {start.day}, {start.year}"
+        out.append(Story("event", start.isoformat(), title, f"{start.day} {calendar.month_name[start.month]} {start.year}", items, weight=1.1))
+    return out
+
+
+def stories_person(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    people = conn.execute(
+        """SELECT p.id, p.name, COUNT(DISTINCT f.media_id) AS n FROM people p JOIN faces f ON f.person_id = p.id
+           WHERE p.user_id = ? AND p.name IS NOT NULL AND p.hidden = 0 AND f.removed = 0
+           GROUP BY p.id HAVING n >= 10 ORDER BY p.id""",
+        (user_id,),
+    ).fetchall()
+    p = _rotate(list(people), d, "person")
+    if p is None:
+        return []
+    cands = candidates(conn, user_id, "m.id IN (SELECT media_id FROM faces WHERE person_id = ? AND removed = 0)", (p["id"],))
+    years = {c.taken.year for c in cands}
+    if len(years) >= 2:
+        title, key = f"{p['name']} through the years", f"{p['id']}:years:{d.isoformat()[:7]}"
+    else:
+        title, key = f"{p['name']}, {next(iter(years), d.year)}", f"{p['id']}:{d.isoformat()[:7]}"
+    items = pick_best(cands)
+    return [Story("person", key, title, None, items, weight=0.9)] if items else []
+
+
+def stories_best_of(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    out = []
+    if d.day == 1:
+        prev = d - timedelta(days=1)
+        ym = prev.strftime("%Y-%m")
+        items = pick_best(candidates(conn, user_id, "substr(m.taken_local, 1, 7) = ?", (ym,)))
+        if items:
+            out.append(Story("best_of", ym, f"Best of {calendar.month_name[prev.month]} {prev.year}", None, items, 0.8))
+    if (d.month, d.day) in ((12, 31), (1, 1)):
+        year = d.year if d.month == 12 else d.year - 1
+        items = pick_best(candidates(conn, user_id, "substr(m.taken_local, 1, 4) = ?", (f"{year:04d}",)), 8, 25)
+        if items:
+            out.append(Story("best_of", str(year), f"Best of {year}", None, items, 1.5))
+    return out
+
+
+def stories_throwback(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    cutoff = (d - timedelta(days=365)).isoformat()
+    places = conn.execute(
+        f"""SELECT m.place, COUNT(*) AS n, MAX(m.taken_local) AS last FROM media m
+            WHERE m.user_id = ? AND {VISIBLE} AND m.place IS NOT NULL
+            GROUP BY m.place HAVING n >= 10 AND last < ? ORDER BY m.place""",
+        (user_id, cutoff),
+    ).fetchall()
+    # Not every day: roughly one day in three.
+    if not places or int(hashlib.sha1(f"{d}:tb".encode()).hexdigest(), 16) % 3:
+        return []
+    p = _rotate(list(places), d, "throwback")
+    items = pick_best(candidates(conn, user_id, "m.place = ?", (p["place"],)))
+    if not items:
+        return []
+    return [Story("throwback", f"place:{p['place']}:{d.isoformat()[:7]}", f"Remember {_city(p['place'])}?",
+                  f"Last visit {p['last'][:4]}", items, 0.7)]
+
+
+# -- build and store -------------------------------------------------------------------
+
+
+def _item_json(c: Cand) -> dict[str, Any]:
+    dur = PHOTO_SECONDS if c.kind == "photo" else min(VIDEO_MAX_SECONDS, c.duration or PHOTO_SECONDS)
+    return {"media_id": c.id, "duration": round(dur, 2), "caption": ""}
+
+
+def build_stories(conn: sqlite3.Connection, user_id: int, d: date) -> list[str]:
+    """Compute and store the stories shown on date d. Returns their ids."""
+    stories: list[Story] = []
+    otd = stories_on_this_day(conn, user_id, d)
+    stories += otd
+    home = compute_home(conn, user_id)
+    if home:
+        stories += stories_trips(conn, user_id, d, find_trips(conn, user_id, home))
+    stories += stories_events(conn, user_id, d, {int(s.key[:4]) for s in otd})
+    stories += stories_person(conn, user_id, d)
+    stories += stories_best_of(conn, user_id, d)
+    stories += stories_throwback(conn, user_id, d)
+
+    ids = []
+    t = now()
+    with transaction(conn):
+        conn.execute("DELETE FROM stories WHERE user_id = ? AND for_date = ? AND hidden = 0", (user_id, d.isoformat()))
+        for s in stories:
+            sid = s.id_for(user_id)
+            cover = max(s.items, key=lambda c: c.score)
+            conn.execute(
+                """INSERT INTO stories (id, user_id, for_date, type, title, subtitle, items, cover, score, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET for_date = excluded.for_date, title = excluded.title,
+                     subtitle = excluded.subtitle, items = excluded.items, cover = excluded.cover,
+                     score = excluded.score, created_at = excluded.created_at""",
+                (sid, user_id, d.isoformat(), s.type, s.title, s.subtitle,
+                 json.dumps([_item_json(c) for c in s.items]), cover.id,
+                 s.weight * float(np.mean([c.score for c in s.items])), t),
+            )
+            ids.append(sid)
+    return ids
+
+
+def story_json(r: sqlite3.Row, hidden_media: set[int] | None = None) -> dict[str, Any]:
+    items = json.loads(r["items"])
+    if hidden_media:
+        items = [i for i in items if i["media_id"] not in hidden_media]
+    for i in items:
+        i["thumb"] = f"/memories/v1/media/{i['media_id']}/thumb?size=1024"
+    cover = r["cover"] if any(i["media_id"] == r["cover"] for i in items) else (items[0]["media_id"] if items else None)
+    return {
+        "id": r["id"], "type": r["type"], "title": r["title"], "subtitle": r["subtitle"], "date": r["for_date"],
+        "items": items, "cover": cover,
+        "cover_thumb": f"/memories/v1/media/{cover}/thumb?size=1024" if cover else None,
+        "video": f"/memories/v1/stories/{r['id']}/video",
+    }

@@ -1,0 +1,78 @@
+from datetime import date, datetime, timedelta
+
+from helpers import add_media, add_user
+
+from memories.stories import builder
+
+
+def test_pick_best_removes_near_duplicates_and_keeps_time_order(conn):
+    u = add_user(conn, "a@x")
+    base = datetime(2024, 7, 1, 9)
+    for i in range(40):
+        add_media(conn, u, (base + timedelta(minutes=10 * i)).isoformat(), phash=i * 1_000_003, sharpness=50 + i)
+    # 5 near-identical shots (same phash) of one scene
+    for i in range(5):
+        add_media(conn, u, (base + timedelta(minutes=1 + i)).isoformat(), phash=42, sharpness=10 + i)
+    picked = builder.pick_best(builder.candidates(conn, u))
+    assert 8 <= len(picked) <= 20
+    assert [c.taken for c in picked] == sorted(c.taken for c in picked)
+    assert sum(1 for c in picked if c.phash == 42) <= 1
+
+
+def test_too_few_photos_make_no_story(conn):
+    u = add_user(conn, "a@x")
+    for i in range(3):
+        add_media(conn, u, f"2024-07-01T10:00:0{i}")
+    assert builder.pick_best(builder.candidates(conn, u)) == []
+
+
+def test_build_stories_on_this_day_trip_and_hide(conn):
+    u = add_user(conn, "a@x")
+    home = (-25.97, 32.57)  # Maputo
+    # Home photos, many at night.
+    for i in range(30):
+        add_media(conn, u, f"2025-0{1 + i % 6}-{1 + i % 27:02d}T21:00:00", lat=home[0], lon=home[1], place="Maputo, Mozambique")
+    # Three years ago today: 10 photos.
+    for i in range(10):
+        add_media(conn, u, f"2023-12-10T1{i % 10}:00:00", lat=home[0], lon=home[1], place="Maputo, Mozambique", phash=i * 7919)
+    # A weekend trip to Inhambane that ended two days ago (Fri 5 - Sun 7 Dec 2026), ~370 km away.
+    for i in range(24):
+        day = 5 + i % 3
+        add_media(conn, u, f"2026-12-0{day}T{8 + i % 10:02d}:{i:02d}:00", lat=-23.86, lon=35.38,
+                  place="Inhambane, Mozambique", phash=i * 104729)
+    d = date(2026, 12, 9)
+    ids = builder.build_stories(conn, u, d)
+    rows = {r["type"]: r for r in conn.execute("SELECT * FROM stories WHERE user_id = ?", (u,))}
+    assert rows["trip"]["title"] == "Weekend in Inhambane"
+    assert len(ids) >= 1
+
+    ids = builder.build_stories(conn, u, date(2026, 12, 10))
+    titles = {r["title"] for r in conn.execute("SELECT title FROM stories WHERE for_date = '2026-12-10'")}
+    assert "3 years ago today" in titles
+
+    # Dismiss the trip: it does not come back on the next day it would show.
+    trip_id = rows["trip"]["id"]
+    conn.execute("UPDATE stories SET hidden = 1 WHERE id = ?", (trip_id,))
+    builder.build_stories(conn, u, date(2026, 12, 10))
+    assert conn.execute("SELECT hidden FROM stories WHERE id = ?", (trip_id,)).fetchone()[0] == 1
+
+
+def test_stories_api_and_hidden_photo_never_returns(client, seafile, conn):
+    token = seafile.add_user("ana", "pw", "ana@example.com")
+    h = {"Authorization": f"Token {token}"}
+    uid = client.get("/memories/v1/auth/me", headers=h).json()["id"]
+    for i in range(6):
+        add_media(conn, uid, f"2020-12-10T1{i}:00:00", phash=i * 99991)
+    stories = client.get("/memories/v1/stories?date=2026-12-10", headers=h).json()["stories"]
+    assert stories and stories[0]["title"] == "6 years ago today"
+    sid, first = stories[0]["id"], stories[0]["items"][0]["media_id"]
+    assert client.post(f"/memories/v1/stories/{sid}/hide", json={"media_id": first}, headers=h).status_code == 200
+    story = client.get(f"/memories/v1/stories/{sid}", headers=h).json()
+    assert first not in [i["media_id"] for i in story["items"]]
+
+    # Another user cannot see or hide it.
+    other = seafile.add_user("ben", "pw", "ben@example.com")
+    ho = {"Authorization": f"Token {other}"}
+    assert client.get(f"/memories/v1/stories/{sid}", headers=ho).status_code == 404
+    assert client.post(f"/memories/v1/stories/{sid}/hide", headers=ho).status_code == 404
+    assert client.get("/memories/v1/stories?date=2026-12-10", headers=ho).json()["stories"] == []
