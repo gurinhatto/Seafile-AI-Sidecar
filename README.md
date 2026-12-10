@@ -9,10 +9,10 @@ Built from the Notion page *Seafile AI Photos: Project Guide* (Phases 1 to 4 and
 Phase 0 is Pi setup, and Phase 5, the NPU, has a switch that falls back to the CPU).
 
 ```
-Phone app --HTTPS over Tailscale--> Caddy on the Pi
-                                     |-- /            -> Seafile (unchanged)
-                                     |-- /memories/*  -> api (FastAPI)  --+-- SQLite (WAL): metadata, vectors, people
-                                                         worker ----------+-- cache/: thumbnails, story videos
+Phone app --HTTPS--> Seafile's Caddy (seafile-caddy)
+                      |-- /            -> Seafile (unchanged)
+                      |-- /memories/*  -> api (FastAPI)  --+-- SQLite (WAL): metadata, vectors, people
+                                          worker ----------+-- cache/: thumbnails, story videos
 ```
 
 - Seafile stays the source of truth. The service only reads files through the
@@ -33,7 +33,8 @@ Phone app --HTTPS over Tailscale--> Caddy on the Pi
 | `memories/worker.py` | Background loop: crawl, index, AI, nightly tasks, renders |
 | `memories/ops.py` | `/health`, backups, alerts |
 | `migrations/` | Alembic migrations (the schema) |
-| `compose.yml`, `Dockerfile`, `deploy/Caddyfile` | Deployment on the Pi |
+| `compose.yml`, `Dockerfile` | Deployment next to Seafile 12 Docker (reuses its Caddy) |
+| `deploy/Caddyfile` | Only for a hand-written Caddyfile setup instead of Seafile's caddy-docker-proxy |
 | `scripts/` | GeoNames download, model download, backup, benchmark |
 
 ## Deploy on the Pi
@@ -49,10 +50,16 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 ./scripts/download_geonames.sh ./data/geonames   # offline place names (Phase 1)
 ./scripts/fetch_models.sh ./models               # AI models (Phase 3), read the licences
 
-lscpu -e                                         # find the A76 cores, fix cpuset in compose.yml
+docker network ls | grep seafile-net             # must exist (created by Seafile's compose)
+lscpu -e                                         # find the fast cores, fix cpuset in compose.yml
 docker compose up -d --build
-curl -s https://YOUR-PI.ts.net/health | python3 -m json.tool
+curl -s https://YOUR-SEAFILE-HOST/memories/v1/health | python3 -m json.tool
 ```
+
+The `api` container joins `seafile-net` and carries Caddy labels, so Seafile's
+existing Caddy (caddy-docker-proxy) adds the `/memories/*` route by itself. Nothing in
+the Seafile compose files changes. `SEAFILE_SERVER_HOSTNAME` and `SEAFILE_SERVER_PROTOCOL`
+must match Seafile's `.env` exactly.
 
 Important settings in `.env`:
 

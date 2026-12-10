@@ -4,8 +4,10 @@
 #   cache/   thumbnails, story clips                (can be rebuilt)
 #   models/  ONNX models                            (scripts/fetch_models.sh)
 #
-# Seafile keeps running in its own compose project. The proxy below sends /
-# to Seafile and /memories/ to this service.
+# Runs next to the existing Seafile 12 Docker setup and reuses its Caddy
+# (caddy-docker-proxy). The labels on `api` add one route to Seafile's site:
+#   https://SEAFILE_HOST/memories/*  ->  api:8000
+# Everything else keeps going to Seafile. No second proxy, no new ports.
 
 x-logging: &logging
   driver: json-file
@@ -23,8 +25,8 @@ x-memories: &memories
     - ./cache:/opt/memories/cache
     - ./models:/opt/memories/models:ro
     - ${BACKUP_PATH:-./backup}:/backup
-  extra_hosts:
-    - "host.docker.internal:host-gateway"
+  networks:
+    - seafile-net
   logging: *logging
 
 services:
@@ -32,10 +34,14 @@ services:
     <<: *memories
     command: ["api"]
     environment:
-      THUMB_ACCEL: "1"        # thumbnails are served by Caddy straight from disk
       AI_THREADS: "2"
-    # Interactive API on the two Cortex-A76 cores. Check the numbers with `lscpu -e`
-    # (the cores with the highest MAXMHZ) and adjust.
+    labels:
+      # Must be exactly the same site address as the `caddy:` label on the
+      # seafile service in seafile-server.yml, so Caddy merges the two.
+      caddy: ${SEAFILE_SERVER_PROTOCOL:-https}://${SEAFILE_SERVER_HOSTNAME:?set SEAFILE_SERVER_HOSTNAME in .env}
+      caddy.reverse_proxy: "/memories/* {{upstreams 8000}}"
+    # Interactive API on the fast cores. Check the numbers with `lscpu -e`
+    # (the cores with the highest MAXMHZ) and adjust, or delete this line.
     cpuset: "6,7"
     mem_limit: 1g
     healthcheck:
@@ -58,26 +64,6 @@ services:
       api:
         condition: service_healthy   # the API runs the database migrations first
 
-  proxy:
-    image: caddy:2.8.4-alpine
-    restart: unless-stopped
-    ports:
-      - "443:443"
-      - "80:80"
-    environment:
-      SITE_ADDRESS: ${SITE_ADDRESS:-pi.your-tailnet.ts.net}
-      SEAFILE_UPSTREAM: ${SEAFILE_UPSTREAM:-host.docker.internal:8080}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./cache:/srv/memories-cache:ro
-      - caddy-data:/data
-      # Lets Caddy get the HTTPS certificate for *.ts.net names from Tailscale.
-      - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock
-    depends_on:
-      - api
-    logging: *logging
-
-volumes:
-  caddy-data:
+networks:
+  seafile-net:
+    external: true   # created by Seafile's compose; check with `docker network ls`
