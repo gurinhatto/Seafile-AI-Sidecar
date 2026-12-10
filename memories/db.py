@@ -47,12 +47,21 @@ def migrate(path: Path | None = None) -> None:
     from alembic import command
     from alembic.config import Config
 
+    import fcntl
+
     path = path or get_settings().db_path
     path.parent.mkdir(parents=True, exist_ok=True)
     cfg = Config(str(ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(ROOT / "migrations"))
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{path}")
-    command.upgrade(cfg, "head")
+    # The api and worker containers share the database: only one migrates at a time,
+    # the other waits and then finds nothing left to do.
+    with open(path.parent / ".migrate.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            command.upgrade(cfg, "head")
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
     # WAL is a property of the file; set it once here as well.
     conn = connect(path)
     conn.close()
