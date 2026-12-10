@@ -74,7 +74,7 @@ def test_crawl_index_and_isolation(client, seafile, conn, fake_exiftool):
     years = client.get("/memories/v1/years", headers=ha).json()["years"]
     assert {y["year"] for y in years} == {2023, 2024}
     on_day = client.get("/memories/v1/on-this-day?date=2026-12-10", headers=ha).json()
-    assert [y["year"] for y in on_day["years"]] == [2023]
+    assert list(on_day["years"]) == ["2023"]
 
 
 def test_change_detection_moves_and_duplicates(client, seafile, conn, fake_exiftool):

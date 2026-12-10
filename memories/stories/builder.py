@@ -416,16 +416,23 @@ def build_stories(conn: sqlite3.Connection, user_id: int, d: date) -> list[str]:
     return ids
 
 
-def story_json(r: sqlite3.Row, hidden_media: set[int] | None = None) -> dict[str, Any]:
-    items = json.loads(r["items"])
-    if hidden_media:
-        items = [i for i in items if i["media_id"] not in hidden_media]
-    for i in items:
-        i["thumb"] = f"/memories/v1/media/{i['media_id']}/thumb?size=1024"
-    cover = r["cover"] if any(i["media_id"] == r["cover"] for i in items) else (items[0]["media_id"] if items else None)
+def story_json(conn: sqlite3.Connection, r: sqlite3.Row, hidden_media: set[int] | None = None) -> dict[str, Any]:
+    """A story as the app reads it: items are media objects plus duration and caption."""
+    from ..timeline import media_by_ids
+
+    slots = [i for i in json.loads(r["items"]) if not hidden_media or i["media_id"] not in hidden_media]
+    media = {m["id"]: m for m in media_by_ids(conn, r["user_id"], [i["media_id"] for i in slots])}
+    items = []
+    for i in slots:
+        m = media.get(i["media_id"])
+        if m is None:  # file gone from Seafile since the story was built
+            continue
+        items.append(m | {"media_id": i["media_id"], "duration": i["duration"], "caption": i.get("caption", "")})
+    ids = [i["id"] for i in items]
+    cover = r["cover"] if r["cover"] in ids else (ids[0] if ids else None)
     return {
-        "id": r["id"], "type": r["type"], "title": r["title"], "subtitle": r["subtitle"], "date": r["for_date"],
-        "items": items, "cover": cover,
+        "id": r["id"], "type": r["type"], "title": r["title"], "subtitle": r["subtitle"] or "",
+        "date": r["for_date"], "items": items, "cover": cover,
         "cover_thumb": f"/memories/v1/media/{cover}/thumb?size=1024" if cover else None,
         "video": f"/memories/v1/stories/{r['id']}/video",
     }

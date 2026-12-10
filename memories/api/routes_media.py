@@ -64,7 +64,26 @@ def get_days(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), user: CurrentUse
 
 @router.get("/places")
 def get_places(user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """Places for the Map view: name, lat, lon, count, cover (a media object)."""
     return {"places": tl.places(conn, user.id)}
+
+
+@router.get("/albums")
+def get_albums(user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """Automatic albums grouped as Places, Things (tags) and Years."""
+    return {"albums": tl.albums(conn, user.id)}
+
+
+@router.get("/albums/{album_id:path}/items")
+def get_album_items(album_id: str, cursor: str | None = None, limit: int = Query(1000, ge=1, le=5000),
+                    user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    try:
+        out = tl.album_items(conn, user.id, album_id, cursor, limit)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(400, "bad cursor") from None
+    if out is None:
+        raise HTTPException(404, "unknown album; ids look like place:X, tag:x or year:N")
+    return out
 
 
 def _own(conn: sqlite3.Connection, user: CurrentUser, media_id: int) -> sqlite3.Row:
@@ -77,9 +96,9 @@ def _own(conn: sqlite3.Connection, user: CurrentUser, media_id: int) -> sqlite3.
 @router.get("/media/{media_id}")
 def get_media(media_id: int, user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
     row = _own(conn, user, media_id)
-    out = tl.media_json(row)
+    out = tl.media_list(conn, [row])[0]
     out["status"] = row["status"]
-    out["tags"] = [dict(r) for r in conn.execute("SELECT label, score FROM tags WHERE media_id = ? ORDER BY score DESC", (media_id,))]
+    out["tag_scores"] = [dict(r) for r in conn.execute("SELECT label, score FROM tags WHERE media_id = ? ORDER BY score DESC", (media_id,))]
     out["faces"] = [
         {"id": r["id"], "person_id": r["person_id"], "box": [r["x"], r["y"], r["w"], r["h"]]}
         for r in conn.execute("SELECT * FROM faces WHERE media_id = ? AND removed = 0", (media_id,))

@@ -19,7 +19,7 @@ import signal
 import time
 from datetime import date, datetime, timedelta
 
-from . import crypto
+from . import crypto, suggestions
 from .ai import people as people_mod
 from .ai.jobs import AIModels, is_idle, reset_running, run_one
 from .auth import forget_token
@@ -177,6 +177,10 @@ class Worker:
                     kv_set(self.conn, f"stories_built:{uid}:{d.isoformat()}", str(now()))
                 except Exception:
                     log.exception("stories for user %s on %s failed", uid, d)
+            try:
+                suggestions.warm(self.conn, uid)  # runs after midnight: cache for the day starting now
+            except Exception:
+                log.exception("suggestions for user %s failed", uid)
         self.conn.execute("DELETE FROM kv WHERE key LIKE 'stories_built:%' AND CAST(value AS INTEGER) < ?", (now() - 7 * 86400,))
         log.info("purged %d long-missing items", purge_missing(self.conn))
         try:

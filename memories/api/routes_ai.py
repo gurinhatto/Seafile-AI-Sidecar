@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import io
 import sqlite3
 import threading
@@ -13,29 +14,59 @@ from pydantic import BaseModel
 from .. import timeline as tl
 from ..ai import people as people_mod
 from ..ai.jobs import face_crop
-from ..ai.search import EmbeddingIndex
+from ..ai.search import shared_index as _index
 from ..auth import CurrentUser, current_user, get_db
 from ..config import get_settings
 from ..db import transaction
 
 router = APIRouter(tags=["ai"])
 
-_index = EmbeddingIndex()
 _clip = None
 _clip_lock = threading.Lock()
 
 
 def text_encoder():
-    """The text half of CLIP, loaded on first search."""
+    """The text half of CLIP, loaded on first search. None when the model is not installed."""
     global _clip
     with _clip_lock:
         if _clip is None:
             from ..ai.clip import Clip
 
             _clip = Clip(get_settings(), load_image=False, load_text=True)
-    if not _clip.text_ready:
-        raise HTTPException(503, "search is not available: CLIP text model not installed")
-    return _clip
+    return _clip if _clip.text_ready else None
+
+
+# Words the app's chips send, mapped to tag labels.
+TAG_ALIASES = {"dog": "pets", "dogs": "pets", "cat": "pets", "cats": "pets", "pet": "pets",
+               "sunsets": "sunset", "birthdays": "birthday", "beaches": "beach", "mountains": "mountain"}
+MONTHS = {m.lower(): f"{i:02d}" for i, m in enumerate(calendar.month_name) if m}
+
+
+def text_search(conn: sqlite3.Connection, user_id: int, q: str, allowed: set[int] | None, limit: int) -> list[int]:
+    """Search without CLIP: every word must match a tag, place, folder or file name, year or month."""
+    words = [w for w in q.lower().replace(",", " ").split() if w][:6]
+    if not words:
+        return []
+    clauses, params = [], [user_id]
+    for w in words:
+        like = f"%{w}%"
+        conds = ["lower(COALESCE(m.place, '')) LIKE ?", "lower(m.path) LIKE ?",
+                 "m.id IN (SELECT media_id FROM tags WHERE label = ? AND score >= ?)"]
+        p: list = [like, like, TAG_ALIASES.get(w, w), tl.TAG_MIN_SCORE]
+        if w.isdigit() and len(w) == 4:
+            conds.append("substr(m.taken_local, 1, 4) = ?")
+            p.append(w)
+        if w in MONTHS:
+            conds.append("substr(m.taken_local, 6, 2) = ?")
+            p.append(MONTHS[w])
+        clauses.append("(" + " OR ".join(conds) + ")")
+        params += p
+    rows = conn.execute(
+        f"""SELECT m.id FROM media m WHERE m.user_id = ? AND {tl.VISIBLE} AND {" AND ".join(clauses)}
+            ORDER BY m.taken_local DESC LIMIT ?""",
+        (*params, limit * 4),
+    ).fetchall()
+    return [r[0] for r in rows if allowed is None or r[0] in allowed][:limit]
 
 
 def _filter_ids(conn: sqlite3.Connection, user_id: int, year: int | None, place: str | None,
@@ -76,22 +107,24 @@ def search(
     user: CurrentUser = Depends(current_user),
     conn: sqlite3.Connection = Depends(get_db),
 ):
-    clip = text_encoder()
     allowed = _filter_ids(conn, user.id, year, place, person, kind, tag)
     if allowed is not None and not allowed:
-        return {"query": q, "items": []}
-    query_vec = clip.encode_text([q])[0]
-    hits = _index.search(conn, user.id, clip.version, query_vec, allowed, limit)
-    rows = tl.list_media(conn, user.id, [mid for mid, _ in hits])
+        return {"query": q, "mode": "none", "items": []}
+    clip = text_encoder()
+    hits: list[tuple[int, float]] = []
+    if clip is not None:
+        hits = _index.search(conn, user.id, clip.version, clip.encode_text([q])[0], allowed, limit)
+    mode = "semantic"
+    if not hits:  # no model yet, or no photo embedded yet: match words instead
+        mode = "text"
+        hits = [(mid, 0.0) for mid in text_search(conn, user.id, q, allowed, limit)]
+    rows = [r for r in tl.list_media(conn, user.id, [mid for mid, _ in hits])
+            if r["status"] == "indexed" and r["dup_of"] is None]
     scores = dict(hits)
-    items = []
-    for r in rows:
-        if r["status"] != "indexed" or r["dup_of"] is not None:
-            continue
-        j = tl.media_json(r)
-        j["score"] = round(scores[r["id"]], 4)
-        items.append(j)
-    return {"query": q, "items": items}
+    items = tl.media_list(conn, rows)
+    for j in items:
+        j["score"] = round(scores[j["id"]], 4)
+    return {"query": q, "mode": mode, "items": items}
 
 
 @router.get("/tags")
@@ -189,7 +222,7 @@ def person_media(person_id: int, cursor: str | None = None, limit: int = Query(2
     more = len(rows) > limit
     rows = rows[:limit]
     return {
-        "items": [tl.media_json(r) for r in rows],
+        "items": tl.media_list(conn, rows),
         "next_cursor": tl.encode_cursor(rows[-1]["taken_local"], rows[-1]["id"]) if more and rows else None,
     }
 

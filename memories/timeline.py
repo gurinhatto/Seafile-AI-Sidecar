@@ -1,7 +1,8 @@
-"""Phase 2 queries: timeline, On this day, years, months, days, places.
+"""Phase 2 queries: timeline, On this day, years, months, days, places, albums.
 
 Every function takes user_id and filters on it. Visible items are indexed,
-not exact duplicates of another item.
+not exact duplicates of another item. JSON shapes follow the app's contract
+(Seafile-Photo-Apps docs/API_CONTRACT.md).
 """
 
 from __future__ import annotations
@@ -9,18 +10,26 @@ from __future__ import annotations
 import base64
 import calendar
 import sqlite3
+import statistics
 from datetime import date, datetime, timedelta
 from typing import Any
 
 VISIBLE = "m.status = 'indexed' AND m.dup_of IS NULL"
 BURST_SECONDS = 2
 API = "/memories/v1"
+TAG_MIN_SCORE = 0.3        # a tag counts for albums, filters and the app's tag list
+ALBUM_MIN_PHOTOS = 5       # smallest "Things" album
 
 
-def media_json(r: sqlite3.Row) -> dict[str, Any]:
+# -- media objects ---------------------------------------------------------------
+
+
+def media_json(r: sqlite3.Row, tags: list[str] | None = None) -> dict[str, Any]:
     return {
         "id": r["id"],
+        "name": r["path"].rsplit("/", 1)[-1],
         "kind": r["kind"],
+        "taken_local": r["taken_local"],
         "taken": r["taken_local"],
         "tz_offset": r["tz_offset"],
         "date_source": r["date_source"],
@@ -32,6 +41,7 @@ def media_json(r: sqlite3.Row) -> dict[str, Any]:
         "lat": r["lat"],
         "lon": r["lon"],
         "camera": r["camera"],
+        "tags": tags or [],
         "repo_id": r["repo_id"],
         "path": r["path"],
         "size": r["size"],
@@ -40,6 +50,30 @@ def media_json(r: sqlite3.Row) -> dict[str, Any]:
         "preview": f"{API}/media/{r['id']}/thumb?size=1024",
         "original": f"{API}/media/{r['id']}/original",
     }
+
+
+def tags_for(conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[str]]:
+    out: dict[int, list[str]] = {}
+    for i in range(0, len(ids), 500):
+        chunk = ids[i : i + 500]
+        for r in conn.execute(
+            f"""SELECT media_id, label FROM tags WHERE media_id IN ({','.join('?' * len(chunk))})
+                AND score >= ? ORDER BY score DESC""",
+            (*chunk, TAG_MIN_SCORE),
+        ):
+            out.setdefault(r["media_id"], []).append(r["label"])
+    return out
+
+
+def media_list(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    tags = tags_for(conn, [r["id"] for r in rows])
+    return [media_json(r, tags.get(r["id"])) for r in rows]
+
+
+def media_by_ids(conn: sqlite3.Connection, user_id: int, ids: list[int]) -> list[dict[str, Any]]:
+    """Media objects in the order of ids; ids of other users or hidden items are dropped."""
+    rows = [r for r in list_media(conn, user_id, ids) if r["status"] == "indexed"]
+    return media_list(conn, rows)
 
 
 # -- cursor -------------------------------------------------------------------
@@ -60,8 +94,9 @@ def _ts(taken: str) -> float:
     return datetime.fromisoformat(taken).timestamp()
 
 
-def collapse_bursts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+def collapse_bursts(rows: list[sqlite3.Row], tags: dict[int, list[str]] | None = None) -> list[dict[str, Any]]:
     """Photos within 2 seconds of each other become one stack; the sharpest is the cover."""
+    tags = tags or {}
     out: list[dict[str, Any]] = []
     group: list[sqlite3.Row] = []
 
@@ -69,7 +104,7 @@ def collapse_bursts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         if not group:
             return
         cover = max(group, key=lambda r: r["sharpness"] or 0) if len(group) > 1 else group[0]
-        item = media_json(cover)
+        item = media_json(cover, tags.get(cover["id"]))
         if len(group) > 1:
             item["stack"] = {"count": len(group), "ids": [r["id"] for r in group]}
         out.append(item)
@@ -119,14 +154,14 @@ def timeline(conn: sqlite3.Connection, user_id: int, cursor: str | None, limit: 
         ).fetchone()
         has_more = more is not None
 
-    days: list[dict[str, Any]] = []
+    tags = tags_for(conn, [r["id"] for r in rows])
     by_day: dict[str, list[sqlite3.Row]] = {}
     for r in rows:
         by_day.setdefault(r["taken_local"][:10], []).append(r)
-    for day, items in by_day.items():
-        days.append({"date": day, "items": collapse_bursts(items)})
+    days = [{"date": day, "items": collapse_bursts(items, tags)} for day, items in by_day.items()]
     next_cursor = encode_cursor(rows[-1]["taken_local"], rows[-1]["id"]) if has_more and rows else None
-    return {"days": days, "next_cursor": next_cursor}
+    # `items` is the flat list the app reads; `days` is the same items grouped by day.
+    return {"items": [i for d in days for i in d["items"]], "days": days, "next_cursor": next_cursor}
 
 
 # -- On this day --------------------------------------------------------------
@@ -142,20 +177,14 @@ def _mmdd_set(d: date, window: int) -> list[str]:
     return out
 
 
-def on_this_day_rows(
-    conn: sqlite3.Connection, user_id: int, d: date, window: int = 0, exclude_hidden_in_stories: bool = False
-) -> list[sqlite3.Row]:
+def on_this_day_rows(conn: sqlite3.Connection, user_id: int, d: date, window: int = 0) -> list[sqlite3.Row]:
     days = _mmdd_set(d, window)
     marks = ",".join("?" * len(days))
-    extra = ""
-    if exclude_hidden_in_stories:
-        extra = "AND m.id NOT IN (SELECT media_id FROM story_hidden_media WHERE user_id = m.user_id)"
     return conn.execute(
         f"""SELECT m.* FROM media m
             WHERE m.user_id = ? AND {VISIBLE} AND m.is_screenshot = 0
               AND substr(m.taken_local, 6, 5) IN ({marks})
               AND substr(m.taken_local, 1, 4) < ?
-              {extra}
             ORDER BY m.taken_local DESC""",
         (user_id, *days, f"{d.year:04d}"),
     ).fetchall()
@@ -173,10 +202,9 @@ def on_this_day(conn: sqlite3.Connection, user_id: int, d: date) -> dict[str, An
     # Skip a year with fewer than 3 photos, unless it is the only year with photos.
     if len(by_year) > 1:
         by_year = {y: v for y, v in by_year.items() if len(v) >= 3} or by_year
-    years = [
-        {"year": y, "years_ago": d.year - y, "items": collapse_bursts(v)}
-        for y, v in sorted(by_year.items(), reverse=True)
-    ]
+    tags = tags_for(conn, [r["id"] for r in rows])
+    # Contract: {"years": {"2025": [Media], ...}}, newest year first.
+    years = {str(y): collapse_bursts(v, tags) for y, v in sorted(by_year.items(), reverse=True)}
     return {"date": d.isoformat(), "window_days": window, "years": years}
 
 
@@ -228,12 +256,114 @@ def days(conn: sqlite3.Connection, user_id: int, month: str) -> list[dict[str, A
     return out
 
 
+def _covers(conn: sqlite3.Connection, user_id: int, groups: list[dict[str, Any]]) -> None:
+    """Replace the cover id with a full media object (the app expects one)."""
+    media = {m["id"]: m for m in media_by_ids(conn, user_id, [g["cover"] for g in groups])}
+    for g in groups:
+        g["cover_id"] = g["cover"]
+        g["cover"] = media.get(g["cover"])
+
+
+# -- places (Map view) ------------------------------------------------------------
+
+PLACE_KEY = "COALESCE(m.place, printf('%.1f, %.1f', m.lat, m.lon))"
+
+
 def places(conn: sqlite3.Connection, user_id: int) -> list[dict[str, Any]]:
-    out = _grouped(conn, user_id, "m.place")
-    for g in out:
-        g["place"] = g.pop("key")
-    out.sort(key=lambda g: g["count"], reverse=True)
+    """Places with name, lat, lon, count and a cover photo.
+
+    Grouped by nearest city (GeoNames). Photos with GPS but no city (GeoNames not
+    installed, or far from any town) are grouped by coordinates rounded to 0.1 degree.
+    """
+    rows = conn.execute(
+        f"""SELECT {PLACE_KEY} AS k, m.lat, m.lon FROM media m
+            WHERE m.user_id = ? AND {VISIBLE} AND m.lat IS NOT NULL AND m.lon IS NOT NULL""",
+        (user_id,),
+    ).fetchall()
+    coords: dict[str, tuple[list[float], list[float]]] = {}
+    for r in rows:
+        la, lo = coords.setdefault(r["k"], ([], []))
+        la.append(r["lat"])
+        lo.append(r["lon"])
+    groups = _grouped(conn, user_id, PLACE_KEY, "AND m.lat IS NOT NULL AND m.lon IS NOT NULL")
+    out = []
+    for g in groups:
+        la, lo = coords.get(g["key"], ([], []))
+        if not la:
+            continue
+        out.append({
+            "id": f"place:{g['key']}", "name": g["key"],
+            "lat": round(statistics.median(la), 4), "lon": round(statistics.median(lo), 4),
+            "count": g["count"], "cover": g["cover"], "first": g["first"], "last": g["last"],
+        })
+    out.sort(key=lambda p: p["count"], reverse=True)
+    _covers(conn, user_id, out)
     return out
+
+
+# -- automatic albums ---------------------------------------------------------------
+
+
+def _subtitle(n: int) -> str:
+    return "1 photo" if n == 1 else f"{n} photos"
+
+
+def albums(conn: sqlite3.Connection, user_id: int) -> list[dict[str, Any]]:
+    """Places, Things (tags, Phase 3) and Years. Ids: place:X, tag:x, year:N."""
+    out: list[dict[str, Any]] = []
+    for g in sorted(_grouped(conn, user_id, "m.place"), key=lambda g: g["key"]):
+        out.append({"id": f"place:{g['key']}", "title": g["key"].split(",")[0], "subtitle": _subtitle(g["count"]),
+                    "group": "Places", "count": g["count"], "cover": g["cover"]})
+    tag_rows = conn.execute(
+        f"""SELECT t.label, COUNT(*) AS n, MAX(m.id) AS any_id FROM tags t JOIN media m ON m.id = t.media_id
+            WHERE m.user_id = ? AND {VISIBLE} AND t.score >= ?
+            GROUP BY t.label HAVING n >= ? ORDER BY t.label""",
+        (user_id, TAG_MIN_SCORE, ALBUM_MIN_PHOTOS),
+    ).fetchall()
+    for r in tag_rows:
+        cover = conn.execute(
+            f"""SELECT m.id FROM media m JOIN tags t ON t.media_id = m.id
+                WHERE m.user_id = ? AND {VISIBLE} AND t.label = ? AND t.score >= ?
+                ORDER BY t.score * (1 + COALESCE(m.sharpness, 0) / 1000.0) DESC LIMIT 1""",
+            (user_id, r["label"], TAG_MIN_SCORE),
+        ).fetchone()["id"]
+        out.append({"id": f"tag:{r['label']}", "title": r["label"].capitalize(), "subtitle": _subtitle(r["n"]),
+                    "group": "Things", "count": r["n"], "cover": cover})
+    for g in years(conn, user_id):
+        out.append({"id": f"year:{g['year']}", "title": str(g["year"]), "subtitle": _subtitle(g["count"]),
+                    "group": "Years", "count": g["count"], "cover": g["cover"]})
+    _covers(conn, user_id, out)
+    return out
+
+
+def album_items(conn: sqlite3.Connection, user_id: int, album_id: str, cursor: str | None, limit: int) -> dict[str, Any] | None:
+    kind, _, key = album_id.partition(":")
+    params: dict[str, Any] = {"u": user_id, "k": key, "lim": limit + 1, "min": TAG_MIN_SCORE}
+    if kind == "place":
+        cond = f"{PLACE_KEY} = :k"
+    elif kind == "tag":
+        cond = "m.id IN (SELECT media_id FROM tags WHERE label = :k AND score >= :min)"
+    elif kind == "year":
+        cond = "substr(m.taken_local, 1, 4) = :k"
+    else:
+        return None
+    where = f"m.user_id = :u AND {VISIBLE} AND {cond}"
+    if cursor:
+        params["ct"], params["cid"] = decode_cursor(cursor)
+        where += " AND (m.taken_local < :ct OR (m.taken_local = :ct AND m.id < :cid))"
+    rows = conn.execute(
+        f"SELECT m.* FROM media m WHERE {where} ORDER BY m.taken_local DESC, m.id DESC LIMIT :lim", params
+    ).fetchall()
+    more = len(rows) > limit
+    rows = rows[:limit]
+    return {
+        "id": album_id,
+        "items": media_list(conn, rows),
+        "next_cursor": encode_cursor(rows[-1]["taken_local"], rows[-1]["id"]) if more and rows else None,
+    }
+
+
+# -- lookups -------------------------------------------------------------------------
 
 
 def get_media(conn: sqlite3.Connection, user_id: int, media_id: int) -> sqlite3.Row | None:
@@ -243,7 +373,12 @@ def get_media(conn: sqlite3.Connection, user_id: int, media_id: int) -> sqlite3.
 def list_media(conn: sqlite3.Connection, user_id: int, ids: list[int]) -> list[sqlite3.Row]:
     if not ids:
         return []
-    marks = ",".join("?" * len(ids))
-    rows = conn.execute(f"SELECT * FROM media WHERE user_id = ? AND id IN ({marks})", (user_id, *ids)).fetchall()
-    by_id = {r["id"]: r for r in rows}
-    return [by_id[i] for i in ids if i in by_id]
+    by_id: dict[int, sqlite3.Row] = {}
+    uniq = list(dict.fromkeys(ids))
+    for i in range(0, len(uniq), 500):
+        chunk = uniq[i : i + 500]
+        for r in conn.execute(
+            f"SELECT * FROM media WHERE user_id = ? AND id IN ({','.join('?' * len(chunk))})", (user_id, *chunk)
+        ):
+            by_id[r["id"]] = r
+    return [by_id[i] for i in uniq if i in by_id]

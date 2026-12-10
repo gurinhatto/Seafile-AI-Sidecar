@@ -13,7 +13,8 @@ import logging
 import sqlite3
 from dataclasses import dataclass, field
 
-from ..db import now, transaction
+from ..db import kv_get, kv_set, now, transaction
+from ..files import drop_repo_files, sync_repo_files
 from ..seafile import SeafileAuthError, SeafileClient
 from .metadata import media_kind
 
@@ -43,6 +44,9 @@ def crawl_user(conn: sqlite3.Connection, user_id: int, client: SeafileClient, fo
     repos = client.list_repos()
     seen_repo_ids: set[str] = set()
     known = {r["repo_id"]: r for r in conn.execute("SELECT * FROM repos WHERE user_id = ?", (user_id,))}
+    # Libraries crawled before the files index existed are walked once more.
+    files_key = f"files_index_v1:{user_id}"
+    force = force or kv_get(conn, files_key) is None
 
     for repo in repos:
         rid = repo["id"]
@@ -53,17 +57,19 @@ def crawl_user(conn: sqlite3.Connection, user_id: int, client: SeafileClient, fo
         if encrypted:
             stats.repos_skipped_encrypted += 1
             conn.execute(
-                """INSERT INTO repos (user_id, repo_id, name, encrypted, head_commit, last_crawl)
-                   VALUES (?, ?, ?, 1, NULL, ?)
-                   ON CONFLICT(user_id, repo_id) DO UPDATE SET name = excluded.name, encrypted = 1""",
-                (user_id, rid, repo.get("name"), now()),
+                """INSERT INTO repos (user_id, repo_id, name, encrypted, head_commit, last_crawl, kind, owner)
+                   VALUES (?, ?, ?, 1, NULL, ?, ?, ?)
+                   ON CONFLICT(user_id, repo_id) DO UPDATE SET name = excluded.name, encrypted = 1,
+                     kind = excluded.kind, owner = excluded.owner""",
+                (user_id, rid, repo.get("name"), now(), repo.get("type"), repo.get("owner")),
             )
+            drop_repo_files(conn, user_id, rid)  # a library that became a vault leaves the index
             continue
         prev = known.get(rid)
         if prev and prev["head_commit"] == marker and not force:
             continue
         try:
-            files = [f for f in client.list_files_recursive(rid) if media_kind(f["path"])]
+            all_files = list(client.list_files_recursive(rid))
         except SeafileAuthError:
             raise
         except Exception as e:  # one broken library must not stop the others
@@ -72,14 +78,15 @@ def crawl_user(conn: sqlite3.Connection, user_id: int, client: SeafileClient, fo
             continue
         stats.repos_walked += 1
         with transaction(conn):
-            _sync_repo(conn, user_id, rid, files, stats)
+            _sync_repo(conn, user_id, rid, [f for f in all_files if media_kind(f["path"])], stats)
+            sync_repo_files(conn, user_id, rid, all_files)
             conn.execute(
-                """INSERT INTO repos (user_id, repo_id, name, encrypted, head_commit, last_crawl)
-                   VALUES (?, ?, ?, 0, ?, ?)
+                """INSERT INTO repos (user_id, repo_id, name, encrypted, head_commit, last_crawl, kind, owner)
+                   VALUES (?, ?, ?, 0, ?, ?, ?, ?)
                    ON CONFLICT(user_id, repo_id) DO UPDATE SET
-                     name = excluded.name, encrypted = 0,
+                     name = excluded.name, encrypted = 0, kind = excluded.kind, owner = excluded.owner,
                      head_commit = excluded.head_commit, last_crawl = excluded.last_crawl""",
-                (user_id, rid, repo.get("name"), marker, now()),
+                (user_id, rid, repo.get("name"), marker, now(), repo.get("type"), repo.get("owner")),
             )
 
     # Libraries that vanished (deleted or unshared): their media go missing.
@@ -91,7 +98,10 @@ def crawl_user(conn: sqlite3.Connection, user_id: int, client: SeafileClient, fo
                 (now(), user_id, rid),
             )
             stats.missing += cur.rowcount
+            drop_repo_files(conn, user_id, rid)
             conn.execute("DELETE FROM repos WHERE user_id = ? AND repo_id = ?", (user_id, rid))
+    if not stats.errors:
+        kv_set(conn, files_key, str(now()))
     return stats
 
 

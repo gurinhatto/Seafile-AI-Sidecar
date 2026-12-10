@@ -76,19 +76,28 @@ after `POST /memories/v1/crawl`.
 
 ## API (all under `/memories/v1`, all need `Authorization: Token <seafile token>`)
 
+Shapes follow the app's contract (`docs/API_CONTRACT.md` in Seafile-Photo-Apps). A media
+object has `id, name, path, repo_id, kind, taken_local, date_source, width, height, place,
+lat, lon, camera, tags` plus thumbnail links.
+
 | Endpoint | Returns |
 | --- | --- |
 | `POST /auth/login` | `{server?, username, password, otp?}` gives `{token, email, name}`. If 2FA is on and no code was sent: 401 `otp_required` |
 | `POST /auth/logout` | Forgets the stored token |
 | `GET /auth/me`, `GET /status` | Who am I, and indexing progress, libraries, `needs_login` |
 | `POST /crawl` | Crawl my libraries now |
-| `GET /timeline?cursor=&limit=` | Newest first, grouped by day, bursts stacked, keyset cursor |
-| `GET /on-this-day?date=` | Earlier years on this day (±3 days if empty, 29 Feb on 28 Feb, small years skipped) |
-| `GET /years`, `/months?year=`, `/days?month=`, `/places` | Counts and cover photos |
+| `GET /timeline?cursor=&limit=` | `{items, days, next_cursor}`: newest first, bursts stacked, keyset cursor |
+| `GET /on-this-day?date=` | `{years: {"2024": [Media]}}`: earlier years (±3 days if empty, 29 Feb on 28 Feb, small years skipped) |
+| `GET /years`, `/months?year=`, `/days?month=` | Counts and cover photos |
+| `GET /places` | Map view: `name`, `lat`, `lon`, `count`, `cover` (media object) |
+| `GET /albums`, `GET /albums/{id}/items` | Automatic albums `place:X`, `tag:x`, `year:N` in groups Places, Things, Years |
 | `GET /media/{id}` | Metadata, tags, faces. `date_is_guess` is true when the date came from the filename or mtime |
 | `GET /media/{id}/thumb?size=256\|1024` | WebP thumbnail (served from disk by Caddy) |
 | `GET /media/{id}/original` | 302 to Seafile's download link |
-| `GET /search?q=&year=&place=&person=&kind=&tag=` | Search by meaning |
+| `GET /search?q=&year=&place=&person=&kind=&tag=` | Search by meaning; without models, matches tags, places, names, years and months |
+| `GET /suggestions?view=&favourites=` | "Picked for you" cards for the 12 app views; `[]` hides the row |
+| `GET /files/recent`, `/files/counts` | Files area: recently changed files; `{video, document, other}` |
+| `GET /files?type=&sub=&cursor=`, `/files/search?q=` | Files of one type, paged; search by name and folder |
 | `GET /tags` | Automatic tags with counts |
 | `GET /people`, `PATCH /people/{id}` | List; rename, hide, or `merge_into` another person |
 | `GET /people/{id}/media`, `DELETE /people/{id}/faces/{face}` | A person's photos; "not this person" |
@@ -134,7 +143,8 @@ paging, people clustering and fixes, search, and stories.
 
 ## Not done yet
 
-- OCR stage (PP-OCR): the job queue has room for it, but no model code yet.
+- OCR stage (PP-OCR) and text inside PDF/Office files for `/files/search`: not built (optional in the guide).
+- "Often opened" file picks: Seafile does not tell the service what you open, so those cards use recently changed files.
 - SSO login (Shibboleth/OAuth): the guide leaves it for later; check the endpoints on your Seafile version.
 - NPU (Phase 5): `ACCEL=npu` only logs a warning and uses the CPU until a vendor backend is added.
 - Check on your Seafile version: `head_commit_id` in `/api2/repos/` (the crawler falls back

@@ -45,7 +45,7 @@ def list_stories(date: str | None = None, user: CurrentUser = Depends(current_us
         (user.id, d.isoformat()),
     ).fetchall()
     hidden = _hidden_media(conn, user.id)
-    out = [story_json(r, hidden) for r in rows]
+    out = [story_json(conn, r, hidden) for r in rows]
     return {"date": d.isoformat(), "stories": [s for s in out if s["items"]]}
 
 
@@ -55,7 +55,7 @@ def _parse(value: str | None) -> date:
 
 @router.get("/stories/{story_id}")
 def get_story(story_id: str, user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
-    return story_json(_own_story(conn, user.id, story_id), _hidden_media(conn, user.id))
+    return story_json(conn, _own_story(conn, user.id, story_id), _hidden_media(conn, user.id))
 
 
 class HideBody(BaseModel):

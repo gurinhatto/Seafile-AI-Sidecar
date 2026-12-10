@@ -73,6 +73,9 @@ class EmbeddingIndex:
         return [(int(idx.ids[i]), float(sims[i])) for i in top if np.isfinite(sims[i])]
 
 
+shared_index = EmbeddingIndex()
+
+
 def similar_pairs(vecs: np.ndarray, threshold: float = 0.95) -> list[tuple[int, int]]:
     sims = vecs @ vecs.T
     i, j = np.where(np.triu(sims, 1) > threshold)
