@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from ..auth import CurrentUser, current_user, get_db
 from ..db import kv_get, kv_set, now, transaction
-from ..stories.builder import build_stories, story_json
+from ..stories.builder import build_stories, needs_rebuild, story_json
 
 router = APIRouter(tags=["stories"])
 
@@ -37,7 +37,9 @@ def list_stories(date: str | None = None, user: CurrentUser = Depends(current_us
         raise HTTPException(400, "date must be YYYY-MM-DD") from None
     key = f"stories_built:{user.id}:{d.isoformat()}"
     built = kv_get(conn, key)
-    if built is None or now() - int(built) > 6 * 3600:  # stale after 6 hours of new photos
+    # Rebuild when never built, when new photos for this day's stories were indexed since,
+    # or after 6 hours (AI scores and people arrive later and change the picks).
+    if built is None or now() - int(built) > 6 * 3600 or needs_rebuild(conn, user.id, d, int(built)):
         build_stories(conn, user.id, d)
         kv_set(conn, key, str(now()))
     rows = conn.execute(

@@ -20,7 +20,7 @@ from .geo import Geocoder
 
 log = logging.getLogger(__name__)
 
-AI_STAGES = ("embed", "faces")
+AI_STAGES = ("embed", "faces", "aesthetic")
 BACKFILL_AGE_SECONDS = 30 * 86400
 
 
@@ -121,11 +121,16 @@ def _index(conn: sqlite3.Connection, row: sqlite3.Row, client: SeafileClient, se
     return "indexed"
 
 
+def stage_versions(settings: Settings) -> dict[str, str]:
+    return {"embed": settings.clip_model_version, "faces": settings.face_model_version,
+            "aesthetic": settings.aesthetic_model_version}
+
+
 def enqueue_ai_jobs(conn: sqlite3.Connection, media_id: int, mtime: int | None, settings: Settings) -> None:
     """New photos first: anything older than 30 days is backfill (priority 1)."""
     priority = 1 if (mtime or 0) < now() - BACKFILL_AGE_SECONDS else 0
     t = now()
-    versions = {"embed": settings.clip_model_version, "faces": settings.face_model_version}
+    versions = stage_versions(settings)
     for stage in AI_STAGES:
         conn.execute(
             """INSERT INTO jobs (media_id, stage, model_version, priority, status, created_at, updated_at)

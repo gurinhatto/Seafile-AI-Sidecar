@@ -118,3 +118,38 @@ def test_split_loose_clusters_separates_absorbed_small_group():
     labels = np.array([0, 0, 0, 0, 0])  # HDBSCAN merged both people
     out = people.split_loose_clusters(x, labels, 3)
     assert out.tolist() == [0, 0, 0, -1, -1]
+
+
+def test_laion_head_loads_from_the_torch_file():
+    from pathlib import Path
+
+    from memories.ai.aesthetic import load_linear_head, normalized
+
+    w, b = load_linear_head(Path(__file__).parent / "data" / "sa_0_4_vit_b_32_linear.pth")
+    assert w.shape == (512,) and w.dtype == np.float32 and np.isfinite(w).all()
+    assert isinstance(b, float)
+    assert normalized(None) is None and normalized(4.0) == 0.0 and normalized(10.0) == 1.0
+
+
+def test_ensure_jobs_backfills_new_stages_once(conn):
+    from memories.ai.jobs import ensure_jobs
+    from memories.config import Settings
+
+    u = add_user(conn, "a@x")
+    a = add_media(conn, u, "2024-01-01T10:00:00")
+    add_media(conn, u, "2024-01-01T10:00:01", dup_of=a)
+    add_media(conn, u, "2024-01-01T10:00:02", status="new")
+    assert ensure_jobs(conn, Settings(), ["aesthetic"]) == 1
+    assert ensure_jobs(conn, Settings(), ["aesthetic"]) == 0
+    job = conn.execute("SELECT * FROM jobs").fetchone()
+    assert (job["media_id"], job["stage"], job["priority"]) == (a, "aesthetic", 1)
+
+
+def test_laion_score_drives_story_picks():
+    from memories.stories.builder import Cand, score
+
+    def cand(laion):
+        return Cand(id=1, taken=None, kind="photo", lat=None, lon=None, place=None, sharpness=300.0,
+                    brightness=0.5, phash=None, duration=None, aesthetic=None, face_area=0.0, vec=None, laion=laion)
+
+    assert score(cand(7.0)) > score(cand(None)) > score(cand(4.0))

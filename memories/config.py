@@ -87,6 +87,10 @@ class Settings:
     face_min_size: int = field(default_factory=lambda: _int("FACE_MIN_SIZE", 40))
     face_det_threshold: float = field(default_factory=lambda: _float("FACE_DET_THRESHOLD", 0.5))
     face_assign_similarity: float = field(default_factory=lambda: _float("FACE_ASSIGN_SIMILARITY", 0.45))
+    # LAION aesthetic predictor (CLIP ViT-B/32 image encoder + linear head).
+    aesthetic_image_model: str = field(default_factory=lambda: _env("AESTHETIC_IMAGE_MODEL", "aesthetic/vision_model.onnx") or "")
+    aesthetic_head: str = field(default_factory=lambda: _env("AESTHETIC_HEAD", "aesthetic/sa_0_4_vit_b_32_linear.pth") or "")
+    aesthetic_model_version: str = field(default_factory=lambda: _env("AESTHETIC_MODEL_VERSION", "laion-sa-b32-v1") or "")
 
     @property
     def db_path(self) -> Path:

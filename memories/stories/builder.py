@@ -20,6 +20,7 @@ from typing import Any
 
 import numpy as np
 
+from ..ai.aesthetic import normalized as aesthetic_norm
 from ..ai.tags import HIDE_FROM_STORIES
 from ..db import now, transaction
 from ..indexer.geo import haversine_km
@@ -32,6 +33,8 @@ TRIP_KM = 50.0
 EVENT_GAP_HOURS = 3
 EVENT_MIN_PHOTOS = 15
 EVENT_KM = 10.0
+RECENT_MIN_PHOTOS = 5      # a day with this many photos gets a "Today" / "Yesterday" story
+RECENT_LOOKBACK_DAYS = 7   # new photos this recent make the day's stories rebuild
 NEAR_DUP_COSINE = 0.95
 NEAR_DUP_PHASH = 6
 PHOTO_SECONDS = 3.0
@@ -54,6 +57,7 @@ class Cand:
     face_area: float
     vec: np.ndarray | None
     score: float = 0.0
+    laion: float | None = None  # LAION aesthetic score (about 1 to 10) when that model is installed
 
 
 @dataclass
@@ -78,7 +82,7 @@ def candidates(conn: sqlite3.Connection, user_id: int, where: str = "1", params:
     rows = conn.execute(
         f"""
         SELECT m.id, m.taken_local, m.kind, m.lat, m.lon, m.place, m.sharpness, m.brightness, m.phash, m.duration,
-               e.aesthetic, e.vec,
+               e.aesthetic, e.vec, m.aesthetic AS laion,
                (SELECT MAX(f.w * f.h) FROM faces f WHERE f.media_id = m.id AND f.removed = 0) AS face_area
         FROM media m LEFT JOIN embeddings e ON e.media_id = m.id
         WHERE m.user_id = ? AND {VISIBLE} AND m.is_screenshot = 0
@@ -95,6 +99,7 @@ def candidates(conn: sqlite3.Connection, user_id: int, where: str = "1", params:
             r["sharpness"] or 0.0, r["brightness"] if r["brightness"] is not None else 0.5, r["phash"],
             r["duration"], r["aesthetic"], r["face_area"] or 0.0,
             np.frombuffer(r["vec"], dtype=np.float16).astype(np.float32) if r["vec"] else None,
+            laion=r["laion"],
         )
         for r in rows
     ]
@@ -107,8 +112,12 @@ def score(c: Cand) -> float:
     sharp = min(1.0, math.log1p(c.sharpness) / math.log1p(1500.0))
     exposure = max(0.0, 1.0 - abs(c.brightness - 0.5) * 2.2)
     faces = 0.0 if c.face_area <= 0 else (1.0 if c.face_area >= 0.01 else 0.4)
-    aesthetic = 0.5 if c.aesthetic is None else 1 / (1 + math.exp(-c.aesthetic * 40))
     bonus = 0.1 if c.kind == "video" else 0.0
+    laion = aesthetic_norm(c.laion)
+    if laion is not None:
+        # The LAION predictor already judges focus and light, so it carries most of the weight.
+        return 0.15 * sharp + 0.10 * exposure + 0.20 * faces + 0.55 * laion + bonus
+    aesthetic = 0.5 if c.aesthetic is None else 1 / (1 + math.exp(-c.aesthetic * 40))
     return 0.30 * sharp + 0.20 * exposure + 0.20 * faces + 0.30 * aesthetic + bonus
 
 
@@ -319,6 +328,48 @@ def stories_events(conn: sqlite3.Connection, user_id: int, d: date, skip_years: 
     return out
 
 
+def stories_recent_days(conn: sqlite3.Connection, user_id: int, d: date, covered: set[date]) -> list[Story]:
+    """Today and yesterday: any day with a few photos gets a story, unless an event or trip covers it."""
+    out = []
+    for back, label in ((0, "Today"), (1, "Yesterday")):
+        day = d - timedelta(days=back)
+        if day in covered:
+            continue
+        lo, hi = _day_range(day, day)
+        cands = candidates(conn, user_id, "m.taken_local BETWEEN ? AND ?", (lo, hi))
+        if len(cands) < RECENT_MIN_PHOTOS:
+            continue
+        items = pick_best(cands, n_min=RECENT_MIN_PHOTOS - 1, n_max=20)
+        if not items:
+            continue
+        place = Counter(c.place for c in cands if c.place).most_common(1)
+        sub = _city(place[0][0]) if place else f"{calendar.day_name[day.weekday()]}, {day.day} {calendar.month_name[day.month]}"
+        # Keyed by the day, so the same story is "Today" and then "Yesterday", and stays hidden if dismissed.
+        out.append(Story("event", f"day:{day.isoformat()}", label, sub, items, weight=1.2))
+    return out
+
+
+def _covered_days(stories: list[Story]) -> set[date]:
+    days: set[date] = set()
+    for s in stories:
+        if s.type == "trip":
+            start, end = (date.fromisoformat(x) for x in s.key.split(":"))
+            days |= {start + timedelta(days=i) for i in range((end - start).days + 1)}
+        elif s.type == "event" and not s.key.startswith("day:"):
+            days.add(datetime.fromisoformat(s.key).date())
+    return days
+
+
+def needs_rebuild(conn: sqlite3.Connection, user_id: int, d: date, built_at: int) -> bool:
+    """True when photos indexed after the last build belong to this day's stories."""
+    row = conn.execute(
+        """SELECT 1 FROM media WHERE user_id = ? AND status = 'indexed' AND indexed_at >= ?
+           AND (substr(taken_local, 6, 5) = ? OR taken_local >= ?) LIMIT 1""",
+        (user_id, built_at, d.strftime("%m-%d"), (d - timedelta(days=RECENT_LOOKBACK_DAYS)).isoformat()),
+    ).fetchone()
+    return row is not None
+
+
 def stories_person(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
     people = conn.execute(
         """SELECT p.id, p.name, COUNT(DISTINCT f.media_id) AS n FROM people p JOIN faces f ON f.person_id = p.id
@@ -391,6 +442,7 @@ def build_stories(conn: sqlite3.Connection, user_id: int, d: date) -> list[str]:
     if home:
         stories += stories_trips(conn, user_id, d, find_trips(conn, user_id, home))
     stories += stories_events(conn, user_id, d, {int(s.key[:4]) for s in otd})
+    stories += stories_recent_days(conn, user_id, d, _covered_days(stories))
     stories += stories_person(conn, user_id, d)
     stories += stories_best_of(conn, user_id, d)
     stories += stories_throwback(conn, user_id, d)

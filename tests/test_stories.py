@@ -1,7 +1,9 @@
+import json
 from datetime import date, datetime, timedelta
 
 from helpers import add_media, add_user
 
+from memories.db import now
 from memories.stories import builder
 
 
@@ -76,3 +78,42 @@ def test_stories_api_and_hidden_photo_never_returns(client, seafile, conn):
     assert client.get(f"/memories/v1/stories/{sid}", headers=ho).status_code == 404
     assert client.post(f"/memories/v1/stories/{sid}/hide", headers=ho).status_code == 404
     assert client.get("/memories/v1/stories?date=2026-12-10", headers=ho).json()["stories"] == []
+
+
+def test_today_and_yesterday_stories(conn):
+    u = add_user(conn, "a@x")
+    d = date(2026, 12, 11)
+    for i in range(6):
+        add_media(conn, u, f"2026-12-11T1{i}:00:00", phash=i * 99991, place="Maputo, Mozambique")
+    for i in range(5):
+        add_media(conn, u, f"2026-12-10T1{i}:30:00", phash=i * 1_000_003)
+    for i in range(4):  # too few for a story
+        add_media(conn, u, f"2026-12-09T1{i}:30:00", phash=i * 104729)
+    builder.build_stories(conn, u, d)
+    rows = {r["title"]: r for r in conn.execute("SELECT * FROM stories WHERE for_date = '2026-12-11'")}
+    assert set(rows) == {"Today", "Yesterday"}
+    assert rows["Today"]["id"] == builder.Story("event", "day:2026-12-11", "", None, []).id_for(u)
+    assert rows["Today"]["subtitle"] == "Maputo"
+    assert len(json.loads(rows["Yesterday"]["items"])) >= 4
+
+
+def test_event_covers_its_day(conn):
+    u = add_user(conn, "a@x")
+    base = datetime(2026, 12, 10, 12)
+    for i in range(20):  # a party yesterday: an event story, so no separate "Yesterday"
+        add_media(conn, u, (base + timedelta(minutes=10 * i)).isoformat(), phash=i * 1_000_003)
+    builder.build_stories(conn, u, date(2026, 12, 11))
+    titles = [r["title"] for r in conn.execute("SELECT title FROM stories WHERE type = 'event'")]
+    assert len(titles) == 1 and titles[0] != "Yesterday"
+
+
+def test_new_photos_rebuild_the_days_stories(client, seafile, conn):
+    token = seafile.add_user("ana", "pw", "ana@example.com")
+    h = {"Authorization": f"Token {token}"}
+    uid = client.get("/memories/v1/auth/me", headers=h).json()["id"]
+    assert client.get("/memories/v1/stories?date=2026-12-11", headers=h).json()["stories"] == []
+    for i in range(5):
+        add_media(conn, uid, f"2026-12-10T1{i}:00:00", phash=i * 99991, indexed_at=now())
+    stories = client.get("/memories/v1/stories?date=2026-12-11", headers=h).json()["stories"]
+    assert [s["title"] for s in stories] == ["Yesterday"]
+    assert not builder.needs_rebuild(conn, uid, date(2026, 12, 11), now() + 1)

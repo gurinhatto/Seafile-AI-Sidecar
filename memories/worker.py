@@ -21,7 +21,7 @@ from datetime import date, datetime, timedelta
 
 from . import crypto, suggestions
 from .ai import people as people_mod
-from .ai.jobs import AIModels, is_idle, reset_running, run_one
+from .ai.jobs import AIModels, ensure_jobs, is_idle, reset_running, run_one
 from .auth import forget_token
 from .config import get_settings
 from .db import connect, kv_get, kv_set, now
@@ -197,7 +197,11 @@ class Worker:
         if n:
             log.info("resumed %d interrupted jobs", n)
         self.conn.execute("UPDATE story_renders SET status = 'pending' WHERE status = 'running'")
-        log.info("worker started; AI stages enabled: %s", self.models.enabled_stages() or "none (no models found)")
+        stages = self.models.enabled_stages()
+        log.info("worker started; AI stages enabled: %s", stages or "none (no models found)")
+        added = ensure_jobs(self.conn, self.settings, stages)
+        if added:
+            log.info("queued %d AI jobs for photos indexed before their model was installed", added)
         last_alert_check = 0.0
         while not self.stop:
             kv_set(self.conn, "worker_heartbeat", str(now()))

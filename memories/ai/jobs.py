@@ -32,6 +32,7 @@ class AIModels:
         self._clip = None
         self._tags = None
         self._faces = None
+        self._aesthetic = None
         self._loaded = False
 
     def load(self) -> None:
@@ -51,6 +52,11 @@ class AIModels:
         faces = FaceModel(self.settings)
         if faces.ready:
             self._faces = faces
+        from .aesthetic import AestheticModel
+
+        aesthetic = AestheticModel(self.settings)
+        if aesthetic.ready:
+            self._aesthetic = aesthetic
 
     def enabled_stages(self) -> list[str]:
         self.load()
@@ -59,7 +65,26 @@ class AIModels:
             out.append("embed")
         if self._faces is not None:
             out.append("faces")
+        if self._aesthetic is not None:
+            out.append("aesthetic")
         return out
+
+
+def ensure_jobs(conn: sqlite3.Connection, settings: Settings, stages: list[str]) -> int:
+    """Queue jobs for photos indexed before a stage's model was installed (as backfill)."""
+    from ..indexer.process import stage_versions
+
+    versions = stage_versions(settings)
+    added = 0
+    t = now()
+    for stage in stages:
+        added += conn.execute(
+            """INSERT OR IGNORE INTO jobs (media_id, stage, model_version, priority, status, created_at, updated_at)
+               SELECT m.id, ?, ?, 1, 'pending', ?, ? FROM media m
+               WHERE m.status = 'indexed' AND m.dup_of IS NULL""",
+            (stage, versions[stage], t, t),
+        ).rowcount
+    return added
 
 
 def reset_running(conn: sqlite3.Connection) -> int:
@@ -101,6 +126,9 @@ def run_one(conn: sqlite3.Connection, models: AIModels, allow_backfill: bool) ->
             _embed(conn, job, img, models)
         elif job["stage"] == "faces":
             _faces(conn, job, img, models)
+        elif job["stage"] == "aesthetic":
+            score = models._aesthetic.score(img)
+            conn.execute("UPDATE media SET aesthetic = ? WHERE id = ?", (round(score, 3), job["media_id"]))
         conn.execute("UPDATE jobs SET status = 'done', error = NULL, updated_at = ? WHERE id = ?", (now(), job["id"]))
     except Exception as e:
         attempts = job["attempts"] + 1

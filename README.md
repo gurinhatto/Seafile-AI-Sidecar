@@ -27,7 +27,7 @@ Phone app --HTTPS--> Seafile's Caddy (seafile-caddy)
 | `memories/auth.py`, `seafile.py`, `crypto.py` | Seafile-token login, token check (cached for 5 min), encrypted token storage |
 | `memories/indexer/` | Crawler (change detection by head commit, size and mtime), metadata and date rules, thumbnails, offline places |
 | `memories/timeline.py` | Timeline (keyset paging, bursts), On this day, years, months, days, places |
-| `memories/ai/` | MobileCLIP search and tags, SCRFD + ArcFace faces, HDBSCAN people, the job queue |
+| `memories/ai/` | MobileCLIP search and tags, SCRFD + ArcFace faces, HDBSCAN people, LAION aesthetic scores, the job queue |
 | `memories/stories/` | Story finders (On this day, trip, event, person, best of, throwback), best-photo picking, ffmpeg video |
 | `memories/api/` | HTTP routes under `/memories/v1` |
 | `memories/worker.py` | Background loop: crawl, index, AI, nightly tasks, renders |
@@ -69,7 +69,13 @@ Important settings in `.env`:
 - `DEFAULT_TZ`: your home time zone. It is used for videos that only store UTC and
   for files that have no date except their mtime.
 - Without model files the service still works (Phases 1 and 2); the AI stages switch
-  on when the models appear and the containers restart.
+  on when the models appear and the containers restart. When a stage switches on, the
+  worker queues it for every photo already indexed.
+- The aesthetic stage (LAION predictor on CLIP ViT-B/32, 89 MB) is optional. It only
+  changes which photos stories pick; without it they use sharpness, light and a CLIP prompt.
+- Stories: a day with 5 or more photos gets a "Today" or "Yesterday" story unless an
+  event or trip already covers it. New photos for a day's stories rebuild them on the next
+  request instead of waiting for the 6-hour refresh.
 
 The first sign-in starts indexing: the worker crawls every 10 minutes, or right away
 after `POST /memories/v1/crawl`.

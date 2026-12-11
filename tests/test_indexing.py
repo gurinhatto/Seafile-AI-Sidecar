@@ -135,5 +135,5 @@ def test_worker_indexes_and_resumes(client, seafile, conn, fake_exiftool):
         pass
     assert conn.execute("SELECT COUNT(*) FROM media WHERE status = 'indexed'").fetchone()[0] == 3
     # AI jobs were queued for each unique photo; none run because no models are installed.
-    assert conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'pending'").fetchone()[0] == 6
+    assert conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'pending'").fetchone()[0] == 9  # embed, faces, aesthetic
     assert w.models.enabled_stages() == []
