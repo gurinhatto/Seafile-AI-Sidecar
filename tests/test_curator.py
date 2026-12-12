@@ -278,3 +278,19 @@ def test_theme_story_across_years(conn):
     s = builder.stories_theme(conn, u, d)
     assert len(s) == 1 and s[0].title == "Sunset through the years" and s[0].subtitle == "2021–2024"
     assert len({c.taken.year for c in s[0].items}) == 4
+
+
+def test_a_job_that_times_out_counts_as_a_failed_attempt(client, seafile, conn, env, qwen):
+    _library(client, seafile, conn, env)
+
+    def slow(request):
+        raise httpx.ReadTimeout("slow")
+
+    llm_mod.set_transport(httpx.MockTransport(slow))
+    cur = Curator()
+    cur.conn = conn
+    cl = llm_mod.LlmClient(cur.settings)
+    for _ in range(3):
+        cur.step(cl)
+    first = conn.execute("SELECT status, attempts, error FROM llm_jobs ORDER BY priority, rank, id LIMIT 1").fetchone()
+    assert first["status"] == "error" and first["attempts"] == 3 and "LLM_TIMEOUT" in first["error"]

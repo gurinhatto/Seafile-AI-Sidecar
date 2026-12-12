@@ -83,7 +83,11 @@ class LlmClient:
         }
         try:
             r = self.http.post("/v1/chat/completions", json=body)
-        except httpx.TransportError as e:  # refused, timed out, reset
+        except httpx.TimeoutException:
+            # The server is up but this job is too slow: it counts as a failed attempt, so one
+            # heavy photo cannot be retried all night (after MAX_JOB_ATTEMPTS it is set aside).
+            raise LlmBadAnswer(f"no answer within {self.settings.llm_timeout} s (LLM_TIMEOUT)") from None
+        except httpx.TransportError as e:  # refused, reset: the server is down
             raise LlmUnavailable(f"{type(e).__name__}: {e}") from None
         if r.status_code in (502, 503, 504):
             raise LlmUnavailable(f"HTTP {r.status_code}")
