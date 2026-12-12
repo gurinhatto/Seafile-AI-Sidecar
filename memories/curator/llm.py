@@ -142,6 +142,9 @@ class LlmClient:
                 "stream": False,
                 "format": "json",
                 "options": options,
+                # Qwen3-VL "thinking" builds write a long reasoning first: minutes per answer on a
+                # Pi, and it can use up num_predict before the JSON. The tasks need no reasoning.
+                "think": False,
             }
         else:
             content: list[dict] | str = prompt
@@ -159,6 +162,9 @@ class LlmClient:
             }
         try:
             r = self.http.post(path, json=body)
+            if self.ollama and r.status_code == 400 and "think" in r.text.lower():
+                body.pop("think")  # an Ollama build or model that does not know the flag
+                r = self.http.post(path, json=body)
         except httpx.TimeoutException:
             # The server is up but this job is too slow: it counts as a failed attempt, so one
             # heavy photo cannot be retried all night (after MAX_JOB_ATTEMPTS it is set aside).

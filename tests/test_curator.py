@@ -185,7 +185,7 @@ def test_curator_end_to_end(client, seafile, conn, env, qwen):
     assert queue.stats(conn, uid) == {"caption_done": 8, "story_done": 1, "person_done": 1}
     photos = [c for c in qwen.calls if c["messages"][1].get("images")]
     assert len(photos) == 8 and all(c["options"]["num_thread"] == 6 for c in qwen.calls)
-    assert all(c["format"] == "json" for c in qwen.calls)
+    assert all(c["format"] == "json" and c["think"] is False for c in qwen.calls)
 
     # Tags: sunset confirmed (the model's "wrong" does not undo its own tag), beach added,
     # document rejected, unknown words ("lighthouse") left to the caption; "Sea" maps to beach.
@@ -366,3 +366,21 @@ def test_no_download_without_ollama_or_when_turned_off(client, seafile, conn, en
     assert cur.step(llm_mod.LlmClient(cur.settings)) == cur.settings.llm_batch_pause
     assert qwen.calls and all("choices" not in c and "response_format" in c for c in qwen.calls)  # OpenAI style
     assert llm_mod._full_name("qwen3-vl") == "qwen3-vl:latest" and llm_mod._full_name("a/b:2b") == "a/b:2b"
+
+
+def test_think_flag_is_dropped_when_the_server_rejects_it(env, qwen):
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append("think" in body)
+        if "think" in body:
+            return httpx.Response(400, json={"error": '"qwen" does not support thinking'})
+        return httpx.Response(200, json={"message": {"content": '{"title": "Ok"}'}})
+
+    llm_mod.set_transport(httpx.MockTransport(handler))
+    from memories.config import get_settings
+
+    cl = llm_mod.LlmClient(get_settings())
+    cl.ollama = True
+    assert cl.ask_json("s", "p") == {"title": "Ok"} and seen == [True, False]
