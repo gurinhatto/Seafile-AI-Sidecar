@@ -104,7 +104,7 @@ class Settings:
     # Curator: a local vision language model (Qwen-VL through Ollama or llama.cpp's server, any
     # OpenAI-compatible /v1/chat/completions). Empty LLM_URL turns it off.
     llm_url: str = field(default_factory=lambda: (_env("LLM_URL", "") or "").rstrip("/"))
-    llm_model: str = field(default_factory=lambda: _env("LLM_MODEL", "qwen3-vl:4b") or "")
+    llm_model: str = field(default_factory=lambda: _env("LLM_MODEL", "qwen3-vl:4b-instruct") or "")
     llm_model_version: str = field(default_factory=lambda: _env("LLM_MODEL_VERSION", "") or "")  # default: LLM_MODEL
     llm_window: str = field(default_factory=lambda: _env("LLM_WINDOW", "01:00-06:30") or "")  # local time, or "always"
     llm_max_cpu: float = field(default_factory=lambda: _float("LLM_MAX_CPU", 80.0))           # % of the whole board

@@ -66,7 +66,7 @@ services:
 
   # -- Optional: a local vision language model (Qwen-VL) -------------------------------
   # Off unless started with the profile:  docker compose --profile llm up -d
-  # The curator downloads LLM_MODEL (qwen3-vl:4b) into ./ollama on its first start.
+  # The curator downloads LLM_MODEL (qwen3-vl:4b-instruct) into ./ollama on its first start.
   # The curator queues captions, story titles and album titles, and runs them in small
   # batches inside LLM_WINDOW, hibernating while the board is over LLM_MAX_CPU.
 

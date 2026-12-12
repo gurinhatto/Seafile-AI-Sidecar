@@ -100,7 +100,7 @@ docker compose --profile llm up -d
 docker compose logs -f curator     # downloading the model / working / resting / hibernating / sleeping
 ```
 
-On its first start the curator downloads `LLM_MODEL` (qwen3-vl:4b, about 3.3 GB) into
+On its first start the curator downloads `LLM_MODEL` (qwen3-vl:4b-instruct, about 3.3 GB; not plain `qwen3-vl:4b`, which is the "thinking" build and reasons at length before every answer) into
 `./ollama`, with the progress in its log and in `/status`. It is kept there through
 restarts; changing `LLM_MODEL` downloads the new one. `LLM_AUTO_PULL=0` turns this off
 (then `docker compose exec llm ollama pull <model>` by hand).
