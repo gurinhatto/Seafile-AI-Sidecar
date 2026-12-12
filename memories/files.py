@@ -146,7 +146,8 @@ def by_type(conn: sqlite3.Connection, user_id: int, type_group: str, sub: str | 
 
 
 def search(conn: sqlite3.Connection, user_id: int, q: str, limit: int = 100) -> list[dict[str, Any]]:
-    """Every word must appear in the file name or its folder path (case-insensitive)."""
+    """Name matches first (every word in the name or folder path), then documents whose text
+    contains every word (best match first, with a "snippet" around the words)."""
     words = [w for w in q.lower().split() if w][:8]
     if not words:
         return []
@@ -157,7 +158,41 @@ def search(conn: sqlite3.Connection, user_id: int, q: str, limit: int = 100) -> 
             ORDER BY (lower(f.name) LIKE ? ESCAPE '\\') DESC, f.mtime DESC LIMIT ?""",
         (user_id, *params, f"%{_escape(words[0])}%", limit),
     )
-    return [file_json(r) for r in rows]
+    out = [file_json(r) for r in rows]
+    if len(out) < limit:
+        seen = {f["id"] for f in out}
+        for item in _text_matches(conn, user_id, words, limit):
+            if item["id"] not in seen:
+                out.append(item)
+                if len(out) >= limit:
+                    break
+    return out
+
+
+def _fts_query(words: list[str]) -> str:
+    """Each word as a quoted prefix term: user text can never be FTS syntax."""
+    return " ".join('"' + w.replace('"', '""') + '"*' for w in words)
+
+
+def _text_matches(conn: sqlite3.Connection, user_id: int, words: list[str], limit: int) -> list[dict[str, Any]]:
+    try:
+        rows = conn.execute(
+            f"""SELECT f.*, r.name AS library, r.kind AS repo_kind,
+                       snippet(file_fts, 0, '', '', '…', 12) AS snippet
+                FROM file_fts JOIN files f ON f.id = file_fts.rowid
+                LEFT JOIN repos r ON r.user_id = f.user_id AND r.repo_id = f.repo_id
+                WHERE file_fts MATCH ? AND f.user_id = ?
+                ORDER BY bm25(file_fts) LIMIT ?""",
+            (_fts_query(words), user_id, limit),
+        ).fetchall()
+    except sqlite3.OperationalError:  # e.g. a word made only of punctuation
+        return []
+    out = []
+    for r in rows:
+        item = file_json(r)
+        item["snippet"] = r["snippet"]
+        out.append(item)
+    return out
 
 
 def _escape(s: str) -> str:

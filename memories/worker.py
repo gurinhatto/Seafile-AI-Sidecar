@@ -19,7 +19,7 @@ import signal
 import time
 from datetime import date, datetime, timedelta
 
-from . import crypto, suggestions, taglist
+from . import crypto, doctext, suggestions, taglist
 from .ai import people as people_mod
 from .ai.jobs import AIModels, ensure_jobs, is_idle, reset_running, run_one
 from .auth import forget_token
@@ -29,7 +29,7 @@ from .indexer.crawler import crawl_user, purge_missing
 from .indexer.geo import get_geocoder
 from .indexer.process import index_one
 from .ops import backup, check_alerts, disk
-from .seafile import SeafileAuthError, SeafileClient, SeafileUnavailable
+from .seafile import SeafileAuthError, SeafileClient, SeafileError, SeafileUnavailable
 from .stories.builder import build_stories
 from .stories.render import run_pending_render
 
@@ -155,6 +155,47 @@ class Worker:
             did = True
         return did
 
+    # -- text inside documents ----------------------------------------------------------
+
+    def doc_text_step(self, limit: int = 5) -> bool:
+        """Read a few documents for file search. Only when idle: it is the lowest priority work."""
+        if self.settings.doc_text_max_mb <= 0 or not self._seafile_ok():
+            return False
+        if disk(self.settings.cache_dir)["free_gb"] < self.settings.min_free_disk_gb:
+            return False
+        rows = doctext.pending(self.conn, self.settings.doc_text_max_mb << 20, limit)
+        if not rows:
+            return False
+        users = {u["id"]: u for u in self._users()}
+        clients: dict[int, SeafileClient] = {}
+        try:
+            for f in rows:
+                if self.stop:
+                    break
+                user = users.get(f["user_id"])
+                if user is None:
+                    continue
+                if user["id"] not in clients:
+                    token = self._token(user)
+                    if token is None:
+                        users.pop(user["id"])
+                        continue
+                    clients[user["id"]] = SeafileClient(token)
+                try:
+                    doctext.read_one(self.conn, f, clients[user["id"]])
+                except SeafileAuthError:
+                    forget_token(self.conn, user["id"], needs_login=True)
+                    users.pop(user["id"])
+                except SeafileUnavailable:
+                    self._seafile_down()
+                    break
+                except SeafileError as e:  # gone since the crawl, or no permission: try again later
+                    doctext.store(self.conn, f, "error", error=str(e)[:300])
+        finally:
+            for c in clients.values():
+                c.close()
+        return True
+
     # -- nightly ---------------------------------------------------------------------
 
     def nightly_if_due(self) -> None:
@@ -221,6 +262,8 @@ class Worker:
                 tags_dirty, last_tags = False, time.monotonic()
             if not did and is_idle(self.settings.idle_load_threshold):
                 did = run_pending_render(self.conn, self.settings)
+            if not did and is_idle(self.settings.idle_load_threshold):
+                did = self.doc_text_step()
             self.nightly_if_due()
             if time.monotonic() - last_alert_check > 600:
                 check_alerts(self.conn, self.settings)

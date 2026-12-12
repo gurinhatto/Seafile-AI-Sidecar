@@ -63,6 +63,8 @@ class Settings:
     crawl_interval_seconds: int = field(default_factory=lambda: _int("CRAWL_INTERVAL_SECONDS", 600))
     idle_load_threshold: float = field(default_factory=lambda: _float("IDLE_LOAD_THRESHOLD", 2.0))
     max_job_attempts: int = field(default_factory=lambda: _int("MAX_JOB_ATTEMPTS", 3))
+    # Read text inside documents up to this size for file search; 0 turns it off.
+    doc_text_max_mb: int = field(default_factory=lambda: _int("DOC_TEXT_MAX_MB", 25))
     nightly_hour: int = field(default_factory=lambda: _int("NIGHTLY_HOUR", 2))
     min_free_disk_gb: float = field(default_factory=lambda: _float("MIN_FREE_DISK_GB", 2.0))
     disk_alert_percent: float = field(default_factory=lambda: _float("DISK_ALERT_PERCENT", 85.0))

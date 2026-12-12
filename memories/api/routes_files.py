@@ -28,7 +28,7 @@ def counts(user: CurrentUser = Depends(current_user), conn: sqlite3.Connection =
 @router.get("/files/search")
 def search(q: str = Query(..., min_length=1, max_length=200), limit: int = Query(100, ge=1, le=500),
            user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
-    """Files whose name or folder path contains every word of q."""
+    """Files whose name or folder path contains every word of q, then documents containing them."""
     return {"query": q, "items": files_mod.search(conn, user.id, q, limit)}
 
 

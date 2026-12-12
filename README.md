@@ -73,6 +73,8 @@ Important settings in `.env`:
   worker queues it for every photo already indexed.
 - The aesthetic stage (LAION predictor on CLIP ViT-B/32, 89 MB) is optional. It only
   changes which photos stories pick; without it they use sharpness, light and a CLIP prompt.
+- Text inside documents is read by the worker only when the Pi is idle, newest first, up to
+  `DOC_TEXT_MAX_MB` (25 MB; 0 turns it off). Old .doc/.xls/.ppt files are skipped.
 - Stories: a day with 5 or more photos gets a "Today" or "Yesterday" story unless an
   event or trip already covers it. New photos for a day's stories rebuild them on the next
   request instead of waiting for the 6-hour refresh.
@@ -103,7 +105,7 @@ lat, lon, camera, tags` plus thumbnail links.
 | `GET /search?q=&year=&place=&person=&kind=&tag=` | A tag (a chip) returns exactly that tag's photos; places, years and months match directly; anything else is searched by meaning (by words without models) |
 | `GET /suggestions?view=&favourites=` | "Picked for you" cards for the 12 app views; `[]` hides the row |
 | `GET /files/recent`, `/files/counts` | Files area: recently changed files; `{video, document, other}` |
-| `GET /files?type=&sub=&cursor=`, `/files/search?q=` | Files of one type, paged; search by name and folder |
+| `GET /files?type=&sub=&cursor=`, `/files/search?q=` | Files of one type, paged; search by name and folder, then by text inside documents (PDF, docx, xlsx, pptx, OpenDocument, txt, md, csv, rtf), with a `snippet` |
 | `GET /tags?limit=24` | `{items: [{id, label, count, cover}]}`: the app's Gallery chips and Search suggestions. Labels with a score of at least 0.5 on 3 or more photos, synonyms merged, refreshed by the worker after indexing |
 | `GET /tags/{id}/items?cursor=&limit=` | Photos with one tag, newest first; 404 for an unknown tag |
 | `GET /people`, `PATCH /people/{id}` | List; rename, hide, or `merge_into` another person |
@@ -150,7 +152,8 @@ paging, people clustering and fixes, search, and stories.
 
 ## Not done yet
 
-- OCR stage (PP-OCR) and text inside PDF/Office files for `/files/search`: not built (optional in the guide).
+- OCR stage (PP-OCR, text inside photos): not built (optional in the guide). Scanned PDFs
+  without a text layer are not searchable by content for the same reason.
 - "Often opened" file picks: Seafile does not tell the service what you open, so those cards use recently changed files.
 - SSO login (Shibboleth/OAuth): the guide leaves it for later; check the endpoints on your Seafile version.
 - NPU (Phase 5): `ACCEL=npu` only logs a warning and uses the CPU until a vendor backend is added.
