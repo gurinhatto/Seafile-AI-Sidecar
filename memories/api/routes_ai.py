@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from .. import taglist
 from .. import timeline as tl
 from ..ai import people as people_mod
 from ..ai.jobs import face_crop
@@ -36,15 +37,42 @@ def text_encoder():
     return _clip if _clip.text_ready else None
 
 
-# Words the app's chips send, mapped to tag labels.
-TAG_ALIASES = {"dog": "pets", "dogs": "pets", "cat": "pets", "cats": "pets", "pet": "pets",
-               "sunsets": "sunset", "birthdays": "birthday", "beaches": "beach", "mountains": "mountain"}
 MONTHS = {m.lower(): f"{i:02d}" for i, m in enumerate(calendar.month_name) if m}
+STOPWORDS = {"in", "of", "the", "at", "from", "on", "and", "my", "a", "an", "with"}
+
+
+def _words(q: str) -> list[str]:
+    return [w for w in q.lower().replace(",", " ").split() if w and w not in STOPWORDS][:6]
+
+
+def structured(conn: sqlite3.Connection, user_id: int, q: str) -> bool:
+    """True when every word is a tag, a place, a year or a month: match those exactly, not by meaning."""
+    words = _words(q)
+    if not words:
+        return False
+    for w in words:
+        if (w.isdigit() and len(w) == 4) or w in MONTHS or taglist.known(conn, user_id, taglist.canonical(w)):
+            continue
+        if conn.execute(f"SELECT 1 FROM media m WHERE m.user_id = ? AND {tl.VISIBLE} AND lower(m.place) LIKE ? LIMIT 1",
+                        (user_id, f"%{w}%")).fetchone():
+            continue
+        return False
+    return True
+
+
+def tag_hits(conn: sqlite3.Connection, user_id: int, tag: str, allowed: set[int] | None, limit: int) -> list[int]:
+    rows = conn.execute(
+        f"""SELECT m.id FROM media m JOIN tags t ON t.media_id = m.id
+            WHERE m.user_id = ? AND {tl.VISIBLE} AND t.label = ? AND t.score >= ?
+            ORDER BY t.score DESC, m.taken_local DESC""",
+        (user_id, tag, tl.TAG_MIN_SCORE),
+    ).fetchall()
+    return [r[0] for r in rows if allowed is None or r[0] in allowed][:limit]
 
 
 def text_search(conn: sqlite3.Connection, user_id: int, q: str, allowed: set[int] | None, limit: int) -> list[int]:
     """Search without CLIP: every word must match a tag, place, folder or file name, year or month."""
-    words = [w for w in q.lower().replace(",", " ").split() if w][:6]
+    words = _words(q)
     if not words:
         return []
     clauses, params = [], [user_id]
@@ -52,7 +80,7 @@ def text_search(conn: sqlite3.Connection, user_id: int, q: str, allowed: set[int
         like = f"%{w}%"
         conds = ["lower(COALESCE(m.place, '')) LIKE ?", "lower(m.path) LIKE ?",
                  "m.id IN (SELECT media_id FROM tags WHERE label = ? AND score >= ?)"]
-        p: list = [like, like, TAG_ALIASES.get(w, w), tl.TAG_MIN_SCORE]
+        p: list = [like, like, taglist.canonical(w), tl.TAG_MIN_SCORE]
         if w.isdigit() and len(w) == 4:
             conds.append("substr(m.taken_local, 1, 4) = ?")
             p.append(w)
@@ -85,8 +113,8 @@ def _filter_ids(conn: sqlite3.Connection, user_id: int, year: int | None, place:
         clauses.append("m.id IN (SELECT media_id FROM faces WHERE person_id = ? AND user_id = ? AND removed = 0)")
         params += [person, user_id]
     if tag:
-        clauses.append("m.id IN (SELECT media_id FROM tags WHERE label = ?)")
-        params.append(tag)
+        clauses.append("m.id IN (SELECT media_id FROM tags WHERE label = ? AND score >= ?)")
+        params += [taglist.canonical(tag), tl.TAG_MIN_SCORE]
     if not clauses:
         return None
     rows = conn.execute(
@@ -110,12 +138,20 @@ def search(
     allowed = _filter_ids(conn, user.id, year, place, person, kind, tag)
     if allowed is not None and not allowed:
         return {"query": q, "mode": "none", "items": []}
-    clip = text_encoder()
     hits: list[tuple[int, float]] = []
-    if clip is not None:
-        hits = _index.search(conn, user.id, clip.version, clip.encode_text([q])[0], allowed, limit)
-    mode = "semantic"
-    if not hits:  # no model yet, or no photo embedded yet: match words instead
+    tag = taglist.canonical(q)
+    if taglist.known(conn, user.id, tag):  # a chip from /tags: exactly the photos it counts
+        mode = "tag"
+        hits = [(mid, 1.0) for mid in tag_hits(conn, user.id, tag, allowed, limit)]
+    elif structured(conn, user.id, q):  # places, years, months
+        mode = "text"
+        hits = [(mid, 0.0) for mid in text_search(conn, user.id, q, allowed, limit)]
+    else:
+        mode = "semantic"
+        clip = text_encoder()
+        if clip is not None:
+            hits = _index.search(conn, user.id, clip.version, clip.encode_text([q])[0], allowed, limit)
+    if not hits and mode == "semantic":  # no model yet, or no photo embedded yet: match words instead
         mode = "text"
         hits = [(mid, 0.0) for mid in text_search(conn, user.id, q, allowed, limit)]
     rows = [r for r in tl.list_media(conn, user.id, [mid for mid, _ in hits])
@@ -128,13 +164,22 @@ def search(
 
 
 @router.get("/tags")
-def tags(user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
-    rows = conn.execute(
-        f"""SELECT t.label, COUNT(*) AS n FROM tags t JOIN media m ON m.id = t.media_id
-            WHERE m.user_id = ? AND {tl.VISIBLE} GROUP BY t.label ORDER BY n DESC""",
-        (user.id,),
-    ).fetchall()
-    return {"tags": [{"label": r["label"], "count": r["n"]} for r in rows]}
+def tags(limit: int = Query(taglist.DEFAULT_LIMIT, ge=1, le=taglist.MAX_LIMIT),
+         user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """Labels in this person's photos, most photos first. Empty without Phase 3."""
+    return {"items": taglist.tag_list(conn, user.id, limit)}
+
+
+@router.get("/tags/{tag_id}/items")
+def tag_items(tag_id: str, cursor: str | None = None, limit: int = Query(300, ge=1, le=500),
+              user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    try:
+        page = taglist.tag_items(conn, user.id, taglist.canonical(tag_id), cursor, limit)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(400, "bad cursor") from None
+    if page is None:
+        raise HTTPException(404, "unknown tag")
+    return page
 
 
 # -- people ------------------------------------------------------------------------

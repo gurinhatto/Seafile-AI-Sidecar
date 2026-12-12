@@ -167,3 +167,61 @@ def test_photo_suggestions_and_isolation(client, seafile, conn):
         assert client.get(f"/memories/v1/suggestions?view={view}", headers=hb).json()["suggestions"] == []
     assert client.get("/memories/v1/albums", headers=hb).json()["albums"] == []
     assert client.get("/memories/v1/places", headers=hb).json()["places"] == []
+
+
+def test_tags_list_items_and_search(client, seafile, conn):
+    from memories import taglist
+
+    _, h, uid = _user(client, seafile)
+    assert client.get("/memories/v1/tags", headers=h).json() == {"items": []}  # no Phase 3 yet
+
+    beach = [add_media(conn, uid, f"2024-0{1 + i}-01T10:00:00") for i in range(5)]
+    for mid in beach:
+        _tag(conn, mid, "beach")
+    for mid in beach[:3]:
+        _tag(conn, mid, "food", 0.6)
+    for mid in beach[:2]:
+        _tag(conn, mid, "sunset")  # 2 photos: not enough for a chip
+    _tag(conn, beach[3], "car", 0.4)  # below the confidence threshold
+    for mid in beach[:4]:
+        _tag(conn, mid, "screenshot")  # the app computes this chip itself
+    other_token, ho, other = _user(client, seafile, "ben")
+    for i in range(4):
+        _tag(conn, add_media(conn, other, f"2024-02-0{1 + i}T10:00:00"), "mountain")
+    taglist.recompute(conn, uid)  # the worker does this after indexing
+
+    items = client.get("/memories/v1/tags", headers=h).json()["items"]
+    assert [(t["id"], t["label"], t["count"]) for t in items] == [("beach", "Beach", 5), ("food", "Food", 3)]
+    assert MEDIA_KEYS <= set(items[0]["cover"])
+    assert len(client.get("/memories/v1/tags?limit=1", headers=h).json()["items"]) == 1
+
+    page = client.get("/memories/v1/tags/beach/items?limit=3", headers=h).json()
+    assert [m["id"] for m in page["items"]] == beach[::-1][:3] and page["next_cursor"]
+    rest = client.get(f"/memories/v1/tags/beach/items?limit=3&cursor={page['next_cursor']}", headers=h).json()
+    assert [m["id"] for m in rest["items"]] == beach[::-1][3:] and rest["next_cursor"] is None
+    assert client.get("/memories/v1/tags/sea/items", headers=h).json()["items"]  # synonym of beach
+    for unknown in ("sunset", "mountain", "nope"):  # too few, another user's, no such label
+        assert client.get(f"/memories/v1/tags/{unknown}/items", headers=h).status_code == 404
+
+    res = client.get("/memories/v1/search?q=Beach", headers=h).json()
+    assert res["mode"] == "tag" and {m["id"] for m in res["items"]} == set(beach)
+
+    # Deleted photos: the count drops and the chip disappears below 3.
+    conn.execute(f"UPDATE media SET status = 'missing' WHERE id IN ({beach[0]}, {beach[1]}, {beach[2]})")
+    taglist.recompute(conn, uid)
+    items = client.get("/memories/v1/tags", headers=h).json()["items"]
+    assert [(t["id"], t["count"]) for t in items] == []
+
+
+def test_generic_labels_are_not_chips(conn):
+    from memories import taglist
+    from helpers import add_user
+
+    u = add_user(conn, "a@x")
+    for i in range(60):
+        mid = add_media(conn, u, f"2024-01-01T10:{i:02d}:00")
+        _tag(conn, mid, "nature")  # on every photo: filters nothing
+        if i < 10:
+            _tag(conn, mid, "beach")
+    taglist.recompute(conn, u)
+    assert [t["id"] for t in taglist.tag_list(conn, u)] == ["beach"]

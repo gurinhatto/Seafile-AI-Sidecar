@@ -19,7 +19,7 @@ import signal
 import time
 from datetime import date, datetime, timedelta
 
-from . import crypto, suggestions
+from . import crypto, suggestions, taglist
 from .ai import people as people_mod
 from .ai.jobs import AIModels, ensure_jobs, is_idle, reset_running, run_one
 from .auth import forget_token
@@ -203,12 +203,22 @@ class Worker:
         if added:
             log.info("queued %d AI jobs for photos indexed before their model was installed", added)
         last_alert_check = 0.0
+        tags_dirty, last_tags = True, 0.0
         while not self.stop:
             kv_set(self.conn, "worker_heartbeat", str(now()))
             did = self.crawl_if_due()
             did = self.index_batch() or did
+            tags_dirty = tags_dirty or did
             if not did:
                 did = self.ai_step()
+                tags_dirty = tags_dirty or did
+            # The /tags count table: after crawls (deletions), indexing and tagging, at most once a minute.
+            if tags_dirty and (not did or time.monotonic() - last_tags > 60):
+                try:
+                    taglist.recompute_all(self.conn)
+                except Exception:
+                    log.exception("tag counts failed")
+                tags_dirty, last_tags = False, time.monotonic()
             if not did and is_idle(self.settings.idle_load_threshold):
                 did = run_pending_render(self.conn, self.settings)
             self.nightly_if_due()

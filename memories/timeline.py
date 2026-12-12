@@ -17,7 +17,7 @@ from typing import Any
 VISIBLE = "m.status = 'indexed' AND m.dup_of IS NULL"
 BURST_SECONDS = 2
 API = "/memories/v1"
-TAG_MIN_SCORE = 0.3        # a tag counts for albums, filters and the app's tag list
+TAG_MIN_SCORE = 0.5        # a tag counts for albums, filters, search and the app's tag list
 ALBUM_MIN_PHOTOS = 5       # smallest "Things" album
 
 

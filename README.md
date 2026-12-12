@@ -100,11 +100,12 @@ lat, lon, camera, tags` plus thumbnail links.
 | `GET /media/{id}` | Metadata, tags, faces. `date_is_guess` is true when the date came from the filename or mtime |
 | `GET /media/{id}/thumb?size=256\|1024` | WebP thumbnail (served from disk by Caddy) |
 | `GET /media/{id}/original` | 302 to Seafile's download link |
-| `GET /search?q=&year=&place=&person=&kind=&tag=` | Search by meaning; without models, matches tags, places, names, years and months |
+| `GET /search?q=&year=&place=&person=&kind=&tag=` | A tag (a chip) returns exactly that tag's photos; places, years and months match directly; anything else is searched by meaning (by words without models) |
 | `GET /suggestions?view=&favourites=` | "Picked for you" cards for the 12 app views; `[]` hides the row |
 | `GET /files/recent`, `/files/counts` | Files area: recently changed files; `{video, document, other}` |
 | `GET /files?type=&sub=&cursor=`, `/files/search?q=` | Files of one type, paged; search by name and folder |
-| `GET /tags` | Automatic tags with counts |
+| `GET /tags?limit=24` | `{items: [{id, label, count, cover}]}`: the app's Gallery chips and Search suggestions. Labels with a score of at least 0.5 on 3 or more photos, synonyms merged, refreshed by the worker after indexing |
+| `GET /tags/{id}/items?cursor=&limit=` | Photos with one tag, newest first; 404 for an unknown tag |
 | `GET /people`, `PATCH /people/{id}` | List; rename, hide, or `merge_into` another person |
 | `GET /people/{id}/media`, `DELETE /people/{id}/faces/{face}` | A person's photos; "not this person" |
 | `GET /faces/{id}/thumb` | Face crop |
