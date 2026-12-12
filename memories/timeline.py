@@ -309,8 +309,24 @@ def _subtitle(n: int) -> str:
 
 
 def albums(conn: sqlite3.Connection, user_id: int) -> list[dict[str, Any]]:
-    """Places, Things (tags, Phase 3) and Years. Ids: place:X, tag:x, year:N."""
+    """People, Places, Things (tags, Phase 3) and Years. Ids: person:N, place:X, tag:x, year:N.
+
+    A person's album is titled with their name; until they have one, with the curator's
+    suggestion, and "ask_name" tells the app to ask who they are."""
     out: list[dict[str, Any]] = []
+    people = conn.execute(
+        f"""SELECT p.id, p.name, p.album_title, p.naming_skipped, COUNT(DISTINCT m.id) AS n,
+                   (SELECT media_id FROM faces WHERE id = p.cover_face_id) AS cover
+            FROM people p JOIN faces f ON f.person_id = p.id AND f.removed = 0
+            JOIN media m ON m.id = f.media_id AND {VISIBLE}
+            WHERE p.user_id = ? AND p.hidden = 0
+            GROUP BY p.id HAVING n >= ? ORDER BY p.name IS NULL, n DESC""",
+        (user_id, ALBUM_MIN_PHOTOS),
+    ).fetchall()
+    for p in people:
+        out.append({"id": f"person:{p['id']}", "title": p["name"] or p["album_title"] or "Who is this?",
+                    "subtitle": _subtitle(p["n"]), "group": "People", "count": p["n"], "cover": p["cover"],
+                    "person_id": p["id"], "ask_name": p["name"] is None and not p["naming_skipped"]})
     for g in sorted(_grouped(conn, user_id, "m.place"), key=lambda g: g["key"]):
         out.append({"id": f"place:{g['key']}", "title": g["key"].split(",")[0], "subtitle": _subtitle(g["count"]),
                     "group": "Places", "count": g["count"], "cover": g["cover"]})
@@ -345,6 +361,9 @@ def album_items(conn: sqlite3.Connection, user_id: int, album_id: str, cursor: s
         cond = "m.id IN (SELECT media_id FROM tags WHERE label = :k AND score >= :min)"
     elif kind == "year":
         cond = "substr(m.taken_local, 1, 4) = :k"
+    elif kind == "person" and key.isdigit():
+        cond = """m.id IN (SELECT f.media_id FROM faces f JOIN people p ON p.id = f.person_id
+                   WHERE f.person_id = :k AND f.removed = 0 AND p.user_id = :u)"""
     else:
         return None
     where = f"m.user_id = :u AND {VISIBLE} AND {cond}"

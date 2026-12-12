@@ -208,9 +208,17 @@ def tag_items(tag_id: str, cursor: str | None = None, limit: int = Query(300, ge
 # -- people ------------------------------------------------------------------------
 
 
+NAMING_MIN_PHOTOS = 5  # same as the curator's: people with this many photos are asked about
+
+
 def _person_json(r: sqlite3.Row) -> dict:
     return {
         "id": r["id"], "name": r["name"], "hidden": bool(r["hidden"]), "count": r["n"],
+        # The album's title: the name, else the curator's suggestion (never a name), else null.
+        "album_title": r["name"] or r["album_title"],
+        "suggested_title": r["album_title"],
+        # The app asks "Who is this?" for these; answering is PATCH {"name"}, "not now" is {"skip_naming": true}.
+        "ask_name": r["name"] is None and not r["naming_skipped"] and not r["hidden"] and r["n"] >= NAMING_MIN_PHOTOS,
         "cover_face": r["cover_face_id"],
         "cover_thumb": f"/memories/v1/faces/{r['cover_face_id']}/thumb" if r["cover_face_id"] else None,
     }
@@ -230,10 +238,25 @@ def list_people(include_hidden: bool = False, min_photos: int = Query(2, ge=1),
     return {"people": [_person_json(r) for r in rows]}
 
 
+@router.get("/people/naming")
+def people_to_name(limit: int = Query(3, ge=1, le=20), user: CurrentUser = Depends(current_user),
+                   conn: sqlite3.Connection = Depends(get_db)):
+    """People worth a name, most photos first: the app asks the user who they are."""
+    rows = conn.execute(
+        """SELECT p.*, COUNT(DISTINCT f.media_id) AS n FROM people p
+           JOIN faces f ON f.person_id = p.id AND f.removed = 0
+           WHERE p.user_id = ? AND p.name IS NULL AND p.hidden = 0 AND p.naming_skipped = 0
+           GROUP BY p.id HAVING n >= ? ORDER BY n DESC, p.id LIMIT ?""",
+        (user.id, NAMING_MIN_PHOTOS, limit),
+    ).fetchall()
+    return {"people": [_person_json(r) for r in rows]}
+
+
 class PersonPatch(BaseModel):
     name: str | None = None
     hidden: bool | None = None
     merge_into: int | None = None
+    skip_naming: bool | None = None  # "not now": stop asking for this person's name
 
 
 def _own_person(conn: sqlite3.Connection, user_id: int, person_id: int) -> sqlite3.Row:
@@ -246,7 +269,7 @@ def _own_person(conn: sqlite3.Connection, user_id: int, person_id: int) -> sqlit
 @router.patch("/people/{person_id}")
 def patch_person(person_id: int, body: PersonPatch, user: CurrentUser = Depends(current_user),
                  conn: sqlite3.Connection = Depends(get_db)):
-    """Rename, hide, or merge this person into another one."""
+    """Rename, hide, merge this person into another one, or stop asking for their name."""
     _own_person(conn, user.id, person_id)
     with transaction(conn):
         if body.merge_into is not None:
@@ -261,6 +284,9 @@ def patch_person(person_id: int, body: PersonPatch, user: CurrentUser = Depends(
             people_mod.rename(conn, user.id, person_id, name)
         if body.hidden is not None:
             conn.execute("UPDATE people SET hidden = ? WHERE id = ? AND user_id = ?", (int(body.hidden), person_id, user.id))
+        if body.skip_naming is not None:
+            conn.execute("UPDATE people SET naming_skipped = ? WHERE id = ? AND user_id = ?",
+                         (int(body.skip_naming), person_id, user.id))
     row = conn.execute(
         """SELECT p.*, COUNT(DISTINCT f.media_id) AS n FROM people p
            LEFT JOIN faces f ON f.person_id = p.id AND f.removed = 0 WHERE p.id = ? GROUP BY p.id""",

@@ -28,9 +28,10 @@ Phone app --HTTPS--> Seafile's Caddy (seafile-caddy)
 | `memories/indexer/` | Crawler (change detection by head commit, size and mtime), metadata and date rules, thumbnails, offline places |
 | `memories/timeline.py` | Timeline (keyset paging, bursts), On this day, years, months, days, places |
 | `memories/ai/` | MobileCLIP search and tags, SCRFD + ArcFace faces, HDBSCAN people, LAION aesthetic scores, PP-OCR text, the job queue |
-| `memories/stories/` | Story finders (On this day, trip, event, person, best of, throwback), best-photo picking, ffmpeg video |
+| `memories/stories/` | Story finders (On this day, trip, event, person, best of, throwback, theme), best-photo picking, ffmpeg video |
 | `memories/api/` | HTTP routes under `/memories/v1` |
 | `memories/worker.py` | Background loop: crawl, index, AI, nightly tasks, renders |
+| `memories/curator/` | Optional language-model service: its queue, guard (window, CPU, memory, heat) and tasks |
 | `memories/ops.py` | `/health`, backups, alerts |
 | `migrations/` | Alembic migrations (the schema) |
 | `compose.yml`, `Dockerfile` | Deployment next to Seafile 12 Docker (reuses its Caddy) |
@@ -89,6 +90,37 @@ Important settings in `.env`:
   event or trip already covers it. New photos for a day's stories rebuild them on the next
   request instead of waiting for the 6-hour refresh.
 
+### Optional: the curator (Qwen-VL)
+
+A local vision language model makes tags and stories better. It is slow on a Pi, so it
+runs as its own pair of containers, at night, in small batches:
+
+```bash
+docker compose --profile llm up -d
+docker compose exec llm ollama pull qwen3-vl:4b      # about 3.3 GB; once
+docker compose logs -f curator                       # working / resting / hibernating / sleeping
+```
+
+What it does, in this order:
+1. **Captions** the photos in today's and tomorrow's stories and a few photos of each
+   unnamed person, then every other photo, nicest first. The caption is searchable, the
+   model adds labels from a fixed list (wedding, concert, hiking, ...) and drops the fast
+   classifier's wrong ones. Its checks survive a CLIP re-run.
+2. **Story titles**: a livelier title, subtitle and one caption per slide, from the photos'
+   captions, places, dates and the names you gave. A story rebuilt with other photos
+   falls back to its plain title until the curator writes a new one.
+3. **Albums per person**: every person with 5 or more photos is an album (`person:N`).
+   Until you name them, the curator suggests an album title (never a name) and the
+   app asks "Who is this?" (`ask_name`).
+
+When it runs: inside `LLM_WINDOW` (01:00-06:30), batches of `LLM_BATCH_SIZE` (4) with
+`LLM_BATCH_PAUSE` (20 s) between them. Before every job it measures the whole board; at
+`LLM_MAX_CPU` (80%), under `LLM_MIN_FREE_MB` free memory, or at `LLM_MAX_TEMP_C`, it
+hibernates for `LLM_HIBERNATE_SECONDS` and looks again. The model server unloads the
+model after 10 idle minutes, so the RAM is back by day; it has `mem_limit: 6g` and a
+high OOM score, so if memory ever runs out the kernel kills it, never MariaDB.
+Check the license of the model you pull (Qwen3-VL 2B/4B/8B: Apache-2.0).
+
 The first sign-in starts indexing: the worker crawls every 10 minutes, or right away
 after `POST /memories/v1/crawl`.
 
@@ -102,14 +134,14 @@ lat, lon, camera, tags` plus thumbnail links.
 | --- | --- |
 | `POST /auth/login` | `{server?, username, password, otp?}` gives `{token, email, name}`. If 2FA is on and no code was sent: 401 `otp_required` |
 | `POST /auth/logout` | Forgets the stored token |
-| `GET /auth/me`, `GET /status` | Who am I, and indexing progress, libraries, `needs_login` |
+| `GET /auth/me`, `GET /status` | Who am I, and indexing progress, libraries, `needs_login`, `curator` (state and queue) |
 | `POST /crawl` | Crawl my libraries now |
 | `GET /timeline?cursor=&limit=` | `{items, days, next_cursor}`: newest first, bursts stacked, keyset cursor |
 | `GET /on-this-day?date=` | `{years: {"2024": [Media]}}`: earlier years (±3 days if empty, 29 Feb on 28 Feb, small years skipped) |
 | `GET /years`, `/months?year=`, `/days?month=` | Counts and cover photos |
 | `GET /places` | Map view: `name`, `lat`, `lon`, `count`, `cover` (media object) |
-| `GET /albums`, `GET /albums/{id}/items` | Automatic albums `place:X`, `tag:x`, `year:N` in groups Places, Things, Years |
-| `GET /media/{id}` | Metadata, tags, faces. `date_is_guess` is true when the date came from the filename or mtime |
+| `GET /albums`, `GET /albums/{id}/items` | Automatic albums `person:N`, `place:X`, `tag:x`, `year:N` in groups People, Places, Things, Years. A person album has `ask_name` until it has a name |
+| `GET /media/{id}` | Metadata, tags, faces, `text` (OCR), `caption` (curator). `date_is_guess` is true when the date came from the filename or mtime |
 | `GET /media/{id}/thumb?size=256\|1024` | WebP thumbnail (served from disk by Caddy) |
 | `GET /media/{id}/original` | 302 to Seafile's download link |
 | `GET /search?q=&year=&place=&person=&kind=&tag=` | A tag (a chip) returns exactly that tag's photos; places, years and months match directly; anything else is searched by meaning (by words without models) |
@@ -118,10 +150,11 @@ lat, lon, camera, tags` plus thumbnail links.
 | `GET /files?type=&sub=&cursor=`, `/files/search?q=` | Files of one type, paged; search by name and folder, then by text inside documents (PDF, docx, xlsx, pptx, OpenDocument, txt, md, csv, rtf), with a `snippet` |
 | `GET /tags?limit=24` | `{items: [{id, label, count, cover}]}`: the app's Gallery chips and Search suggestions. Labels with a score of at least 0.5 on 3 or more photos, synonyms merged, refreshed by the worker after indexing |
 | `GET /tags/{id}/items?cursor=&limit=` | Photos with one tag, newest first; 404 for an unknown tag |
-| `GET /people`, `PATCH /people/{id}` | List; rename, hide, or `merge_into` another person |
+| `GET /people`, `PATCH /people/{id}` | List with `album_title`, `suggested_title`, `ask_name`; rename, hide, `merge_into` another person, or `skip_naming` ("not now") |
+| `GET /people/naming?limit=3` | Unnamed people worth a name, most photos first: the app's "Who is this?" prompts |
 | `GET /people/{id}/media`, `DELETE /people/{id}/faces/{face}` | A person's photos; "not this person" |
 | `GET /faces/{id}/thumb` | Face crop |
-| `GET /stories?date=`, `GET /stories/{id}` | Stories as data: `{id, type, title, items: [{media_id, duration, caption}], cover}` |
+| `GET /stories?date=`, `GET /stories/{id}` | Stories as data: `{id, type, title, items: [{media_id, duration, caption}], cover}`. Types: on_this_day, trip, event, person, best_of, throwback, theme. Title and captions come from the curator when it has written them |
 | `POST /stories/{id}/hide` | Dismiss a story, or with `{media_id}` one photo from all stories |
 | `POST /stories/{id}/render`, `GET /stories/{id}/video` | Optional 1080x1920 H.264 video |
 | `GET /health` (no auth) | Database, Seafile, worker, queue, disk, CPU temperature |

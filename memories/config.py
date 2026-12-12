@@ -101,6 +101,26 @@ class Settings:
     ocr_dict: str = field(default_factory=lambda: _env("OCR_DICT", "ocr/dict.txt") or "")
     ocr_model_version: str = field(default_factory=lambda: _env("OCR_MODEL_VERSION", "ppocr-det3-latin5-v1") or "")
 
+    # Curator: a local vision language model (Qwen-VL through Ollama or llama.cpp's server, any
+    # OpenAI-compatible /v1/chat/completions). Empty LLM_URL turns it off.
+    llm_url: str = field(default_factory=lambda: (_env("LLM_URL", "") or "").rstrip("/"))
+    llm_model: str = field(default_factory=lambda: _env("LLM_MODEL", "qwen3-vl:4b") or "")
+    llm_model_version: str = field(default_factory=lambda: _env("LLM_MODEL_VERSION", "") or "")  # default: LLM_MODEL
+    llm_window: str = field(default_factory=lambda: _env("LLM_WINDOW", "01:00-06:30") or "")  # local time, or "always"
+    llm_max_cpu: float = field(default_factory=lambda: _float("LLM_MAX_CPU", 80.0))           # % of the whole board
+    llm_min_free_mb: int = field(default_factory=lambda: _int("LLM_MIN_FREE_MB", 1024))
+    llm_max_temp_c: float = field(default_factory=lambda: _float("LLM_MAX_TEMP_C", 80.0))
+    llm_batch_size: int = field(default_factory=lambda: _int("LLM_BATCH_SIZE", 4))
+    llm_batch_pause: int = field(default_factory=lambda: _int("LLM_BATCH_PAUSE", 20))         # seconds between batches
+    llm_hibernate_seconds: int = field(default_factory=lambda: _int("LLM_HIBERNATE_SECONDS", 300))
+    llm_timeout: int = field(default_factory=lambda: _int("LLM_TIMEOUT", 600))
+    llm_image_size: int = field(default_factory=lambda: _int("LLM_IMAGE_SIZE", 448))
+    llm_language: str = field(default_factory=lambda: _env("LLM_LANGUAGE", "English") or "English")
+
+    @property
+    def llm_version(self) -> str:
+        return self.llm_model_version or self.llm_model
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "memories.db"

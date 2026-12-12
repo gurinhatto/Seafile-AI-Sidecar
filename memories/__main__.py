@@ -2,6 +2,7 @@
 
   api            run the HTTP API (uvicorn)
   worker         run the background worker
+  curator        run the language-model curator (captions, story titles, album names)
   migrate        create or upgrade the database
   backup         write a database backup now
   stories        build stories:  stories <user-email> [YYYY-MM-DD]
@@ -50,6 +51,12 @@ def main(argv: list[str]) -> None:
 
         migrate()
         worker_main()
+    elif cmd == "curator":
+        from .curator.service import main as curator_main
+        from .db import migrate
+
+        migrate()
+        curator_main()
     elif cmd == "migrate":
         from .db import migrate
 

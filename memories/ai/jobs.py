@@ -19,6 +19,7 @@ from PIL import Image
 from ..config import Settings
 from ..db import now, transaction
 from ..indexer.thumbs import thumb_path
+from . import captions
 from . import people as people_mod
 
 log = logging.getLogger(__name__)
@@ -154,14 +155,12 @@ def run_one(conn: sqlite3.Connection, models: AIModels, allow_backfill: bool) ->
 def store_text(conn: sqlite3.Connection, media_id: int, model_version: str, text: str) -> None:
     """Save a photo's OCR text; a photo without text keeps an empty row (so it is not read again)."""
     with transaction(conn):
-        conn.execute("DELETE FROM media_fts WHERE rowid = ?", (media_id,))
-        if text:
-            conn.execute("INSERT INTO media_fts (rowid, body) VALUES (?, ?)", (media_id, text))
         conn.execute(
             """INSERT INTO media_text (media_id, model_version, text) VALUES (?, ?, ?)
                ON CONFLICT(media_id) DO UPDATE SET model_version = excluded.model_version, text = excluded.text""",
             (media_id, model_version, text),
         )
+        captions.refresh_fts(conn, media_id)  # the search text holds the caption too
 
 
 def _embed(conn: sqlite3.Connection, job: sqlite3.Row, img: Image.Image, models: AIModels) -> None:
@@ -180,6 +179,7 @@ def _embed(conn: sqlite3.Connection, job: sqlite3.Row, img: Image.Image, models:
             "INSERT INTO tags (media_id, label, score) VALUES (?, ?, ?)",
             [(job["media_id"], label, score) for label, score in tags],
         )
+        captions.apply_tags(conn, job["media_id"])  # the curator's checks stay on top of new CLIP tags
 
 
 def _faces(conn: sqlite3.Connection, job: sqlite3.Row, img: Image.Image, models: AIModels) -> None:

@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from .. import crypto
 from ..auth import CurrentUser, current_user, forget_token, get_db, login_limiter, token_cache, upsert_user
 from ..config import get_settings
-from ..db import now
+from ..db import kv_get, now
 from ..ops import health as health_report
 from ..seafile import InvalidCredentials, OTPRequired, SeafileClient, SeafileError, SeafileUnavailable
 
@@ -95,7 +95,19 @@ def status(user: CurrentUser = Depends(current_user), conn: sqlite3.Connection =
         "needs_login": bool(u["needs_login"]) if u else False,
         "libraries": [dict(r) | {"encrypted": bool(r["encrypted"])} for r in libs],
         "crawl_pending": conn.execute("SELECT 1 FROM crawl_requests WHERE user_id = ?", (user.id,)).fetchone() is not None,
+        "curator": _curator(conn, user.id),
     }
+
+
+def _curator(conn: sqlite3.Connection, user_id: int) -> dict:
+    """The language-model curator: its state (working, resting, hibernating, sleeping, off) and this user's queue."""
+    import json
+
+    from ..curator.queue import stats
+
+    raw = kv_get(conn, "curator_state")
+    state = json.loads(raw) if raw else {"state": "not running"}
+    return state | {"queue": stats(conn, user_id)}
 
 
 @health_router.get("/health/live")

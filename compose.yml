@@ -64,6 +64,45 @@ services:
       api:
         condition: service_healthy   # the API runs the database migrations first
 
+  # -- Optional: a local vision language model (Qwen-VL) -------------------------------
+  # Off unless started with the profile:  docker compose --profile llm up -d
+  # then once:  docker compose exec llm ollama pull qwen3-vl:4b
+  # The curator queues captions, story titles and album titles, and runs them in small
+  # batches inside LLM_WINDOW, hibernating while the board is over LLM_MAX_CPU.
+
+  llm:
+    image: ollama/ollama:latest      # Qwen3-VL needs Ollama 0.12.7 or newer
+    profiles: ["llm"]
+    restart: unless-stopped
+    volumes:
+      - ./ollama:/root/.ollama       # the model files (a few GB)
+    environment:
+      OLLAMA_KEEP_ALIVE: "10m"       # unload the model when the curator is not using it: RAM back by day
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    networks:
+      - seafile-net                  # no ports published: only the curator talks to it
+    # The fast cores (check `lscpu -e`). It shares them with the API, but only at night,
+    # and the curator stops feeding it when the board gets busy.
+    cpuset: "4-7"
+    mem_limit: 6g
+    oom_score_adj: 800               # if memory runs out, the kernel kills this, not MariaDB
+    logging: *logging
+
+  curator:
+    <<: *memories
+    profiles: ["llm"]
+    command: ["curator"]
+    environment:
+      LLM_URL: "http://llm:11434"
+    # It only waits on the model and writes a little to the database.
+    cpuset: "0-3"
+    cpus: "0.5"
+    mem_limit: 512m
+    depends_on:
+      api:
+        condition: service_healthy
+
 networks:
   seafile-net:
     external: true   # created by Seafile's compose; check with `docker network ls`

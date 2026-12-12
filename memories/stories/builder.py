@@ -25,7 +25,7 @@ from ..ai.tags import HIDE_FROM_STORIES
 from ..db import now, transaction
 from ..indexer.geo import haversine_km
 from ..indexer.thumbs import hamming
-from ..timeline import VISIBLE
+from ..timeline import TAG_MIN_SCORE, VISIBLE
 
 log = logging.getLogger(__name__)
 
@@ -425,6 +425,37 @@ def stories_throwback(conn: sqlite3.Connection, user_id: int, d: date) -> list[S
                   f"Last visit {p['last'][:4]}", items, 0.7)]
 
 
+THEME_MIN_PHOTOS = 12
+THEME_MIN_YEARS = 3
+NO_THEME = {"group", "selfie"}  # true in too many photos to make a story about
+
+
+def stories_theme(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    """One thing across the years ("Sunsets through the years"), roughly one day in three."""
+    if int(hashlib.sha1(f"{d}:theme".encode()).hexdigest(), 16) % 3 != 1:
+        return []
+    skip = ",".join(f"'{t}'" for t in sorted(HIDE_FROM_STORIES | NO_THEME))
+    labels = conn.execute(
+        f"""SELECT t.label, COUNT(DISTINCT m.id) AS n, COUNT(DISTINCT substr(m.taken_local, 1, 4)) AS years,
+                   MIN(substr(m.taken_local, 1, 4)) AS first, MAX(substr(m.taken_local, 1, 4)) AS last
+            FROM tags t JOIN media m ON m.id = t.media_id
+            WHERE m.user_id = ? AND {VISIBLE} AND t.score >= ? AND t.label NOT IN ({skip})
+            GROUP BY t.label HAVING n >= ? AND years >= ? ORDER BY t.label""",
+        (user_id, TAG_MIN_SCORE, THEME_MIN_PHOTOS, THEME_MIN_YEARS),
+    ).fetchall()
+    t = _rotate(list(labels), d, "theme")
+    if t is None:
+        return []
+    from ..taglist import label_text
+
+    items = pick_best(candidates(
+        conn, user_id, "m.id IN (SELECT media_id FROM tags WHERE label = ? AND score >= ?)", (t["label"], TAG_MIN_SCORE)))
+    if not items:
+        return []
+    return [Story("theme", f"{t['label']}:{d.isoformat()[:7]}", f"{label_text(t['label'])} through the years",
+                  f"{t['first']}–{t['last']}", items, 0.75, extra={"label": t["label"]})]
+
+
 # -- build and store -------------------------------------------------------------------
 
 
@@ -446,6 +477,7 @@ def build_stories(conn: sqlite3.Connection, user_id: int, d: date) -> list[str]:
     stories += stories_person(conn, user_id, d)
     stories += stories_best_of(conn, user_id, d)
     stories += stories_throwback(conn, user_id, d)
+    stories += stories_theme(conn, user_id, d)
 
     ids = []
     t = now()
@@ -468,10 +500,26 @@ def build_stories(conn: sqlite3.Connection, user_id: int, d: date) -> list[str]:
     return ids
 
 
+def story_basis(r: sqlite3.Row) -> str:
+    """What a story holds. The curator's title belongs to one basis: when the photos, the
+    built title (a person's new name) or the subtitle change, the old one is no longer used."""
+    ids = [i["media_id"] for i in json.loads(r["items"])]
+    raw = json.dumps([r["type"], r["title"], r["subtitle"], ids])
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def ai_text(conn: sqlite3.Connection, r: sqlite3.Row) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM story_ai WHERE story_id = ? AND user_id = ? AND basis = ?", (r["id"], r["user_id"], story_basis(r))
+    ).fetchone()
+
+
 def story_json(conn: sqlite3.Connection, r: sqlite3.Row, hidden_media: set[int] | None = None) -> dict[str, Any]:
     """A story as the app reads it: items are media objects plus duration and caption."""
     from ..timeline import media_by_ids
 
+    ai = ai_text(conn, r)
+    ai_captions = {int(k): v for k, v in json.loads(ai["captions"]).items()} if ai else {}
     slots = [i for i in json.loads(r["items"]) if not hidden_media or i["media_id"] not in hidden_media]
     media = {m["id"]: m for m in media_by_ids(conn, r["user_id"], [i["media_id"] for i in slots])}
     items = []
@@ -479,11 +527,14 @@ def story_json(conn: sqlite3.Connection, r: sqlite3.Row, hidden_media: set[int] 
         m = media.get(i["media_id"])
         if m is None:  # file gone from Seafile since the story was built
             continue
-        items.append(m | {"media_id": i["media_id"], "duration": i["duration"], "caption": i.get("caption", "")})
+        caption = ai_captions.get(i["media_id"]) or i.get("caption", "")
+        items.append(m | {"media_id": i["media_id"], "duration": i["duration"], "caption": caption})
     ids = [i["id"] for i in items]
     cover = r["cover"] if r["cover"] in ids else (ids[0] if ids else None)
+    title = ai["title"] if ai else r["title"]
+    subtitle = (ai["subtitle"] if ai and ai["subtitle"] else r["subtitle"]) or ""
     return {
-        "id": r["id"], "type": r["type"], "title": r["title"], "subtitle": r["subtitle"] or "",
+        "id": r["id"], "type": r["type"], "title": title, "subtitle": subtitle,
         "date": r["for_date"], "items": items, "cover": cover,
         "cover_thumb": f"/memories/v1/media/{cover}/thumb?size=1024" if cover else None,
         "video": f"/memories/v1/stories/{r['id']}/video",

@@ -70,7 +70,7 @@ def get_places(user: CurrentUser = Depends(current_user), conn: sqlite3.Connecti
 
 @router.get("/albums")
 def get_albums(user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
-    """Automatic albums grouped as Places, Things (tags) and Years."""
+    """Automatic albums grouped as People, Places, Things (tags) and Years."""
     return {"albums": tl.albums(conn, user.id)}
 
 
@@ -82,7 +82,7 @@ def get_album_items(album_id: str, cursor: str | None = None, limit: int = Query
     except (ValueError, UnicodeDecodeError):
         raise HTTPException(400, "bad cursor") from None
     if out is None:
-        raise HTTPException(404, "unknown album; ids look like place:X, tag:x or year:N")
+        raise HTTPException(404, "unknown album; ids look like person:N, place:X, tag:x or year:N")
     return out
 
 
@@ -101,6 +101,8 @@ def get_media(media_id: int, user: CurrentUser = Depends(current_user), conn: sq
     out["tag_scores"] = [dict(r) for r in conn.execute("SELECT label, score FROM tags WHERE media_id = ? ORDER BY score DESC", (media_id,))]
     text = conn.execute("SELECT text FROM media_text WHERE media_id = ?", (media_id,)).fetchone()
     out["text"] = text["text"] if text and text["text"] else None  # OCR, when the model is installed
+    cap = conn.execute("SELECT caption FROM media_caption WHERE media_id = ?", (media_id,)).fetchone()
+    out["caption"] = cap["caption"] if cap and cap["caption"] else None  # from the curator, when it runs
     out["faces"] = [
         {"id": r["id"], "person_id": r["person_id"], "box": [r["x"], r["y"], r["w"], r["h"]]}
         for r in conn.execute("SELECT * FROM faces WHERE media_id = ? AND removed = 0", (media_id,))
