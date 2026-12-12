@@ -12,6 +12,9 @@ The board is measured between jobs, when the model is not answering, so the
 model's own load does not count; what is left is Seafile, the worker and the rest.
 A job interrupted (restart, model server down) goes back to the queue unchanged.
 Its state is kept in kv 'curator_state' for GET /status.
+
+On Ollama, a missing LLM_MODEL is downloaded first (LLM_AUTO_PULL, on by default),
+whatever the time: it costs network, not CPU.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from datetime import datetime
 from ..config import Settings, get_settings
 from ..db import connect, kv_set, now
 from . import guard, queue
-from .llm import LlmClient, LlmUnavailable
+from .llm import LlmBadAnswer, LlmClient, LlmUnavailable
 from .tasks import TASKS
 
 log = logging.getLogger("memories.curator")
@@ -43,6 +46,7 @@ class Curator:
         self.last_plan = 0.0
         self._state = ""
         self.done_since_start = 0
+        self.model_ready = False
 
     # -- state -------------------------------------------------------------------------
 
@@ -71,6 +75,8 @@ class Curator:
         except LlmUnavailable as e:
             self.conn.execute("UPDATE llm_jobs SET status = 'pending', updated_at = ? WHERE id = ?", (now(), job["id"]))
             self.set_state("waiting for the model server", str(e))
+            if "not found" in str(e):
+                self.model_ready = False  # removed from the server: download it again
             return False
         except Exception as e:
             attempts = job["attempts"] + 1
@@ -87,12 +93,60 @@ class Curator:
         log.debug("curator %s %s in %.1fs", job["kind"], job["target"], time.monotonic() - started)
         return True
 
+    # -- the model -------------------------------------------------------------------------
+
+    def ensure_model(self, llm: LlmClient) -> float | None:
+        """Make sure LLM_MODEL is on the server, downloading it if needed (any time of day:
+        it costs network, not CPU, and the model is then ready when the window opens).
+        Returns how long to wait, or None when the model is ready."""
+        s = self.settings
+        try:
+            installed = llm.model_installed()
+        except LlmUnavailable as e:
+            self.set_state("waiting for the model server", str(e))
+            return 60.0
+        if installed is None or installed:  # None: not Ollama, the server has its own model
+            self.model_ready = True
+            return None
+        if not s.llm_auto_pull:
+            self.set_state("waiting for the model", f"run: docker compose exec llm ollama pull {s.llm_model}")
+            return float(IDLE_SLEEP)
+        self.set_state("downloading the model", s.llm_model)
+        last = {"pct": -10, "status": ""}
+
+        def progress(status: str, completed, total) -> None:
+            if total and completed is not None:
+                pct = int(100 * completed / total)
+                if pct >= last["pct"] + 10 or (status != last["status"] and pct == 100):
+                    log.info("downloading %s: %s %d%% of %.1f GB", s.llm_model, status, pct, total / 1e9)
+                    self.set_state("downloading the model", f"{s.llm_model}: {pct}% of {total / 1e9:.1f} GB")
+                    last["pct"] = pct
+            elif status != last["status"]:
+                log.info("downloading %s: %s", s.llm_model, status)
+            if status != last["status"]:
+                last["status"] = status
+                if total:
+                    last["pct"] = -10  # a new layer starts at 0%
+
+        try:
+            llm.pull(progress)
+        except (LlmUnavailable, LlmBadAnswer) as e:
+            self.set_state("model download failed", f"{e}; retrying in {IDLE_SLEEP // 60} minutes")
+            return float(IDLE_SLEEP)
+        log.info("model %s downloaded", s.llm_model)
+        self.model_ready = True
+        return None
+
     # -- one pass of the loop -----------------------------------------------------------
 
     def step(self, llm: LlmClient, at: datetime | None = None) -> float:
         """Do what is due now. Returns how long to sleep before the next step."""
         s = self.settings
         at = at or datetime.now()
+        if not self.model_ready:
+            wait = self.ensure_model(llm)
+            if wait is not None:
+                return wait
         if not guard.in_window(self.window, at):
             self.set_state("sleeping", f"outside {s.llm_window}")
             return min(guard.seconds_until_window(self.window, at), 600.0)

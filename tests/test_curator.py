@@ -61,10 +61,24 @@ class FakeQwen:
     def __init__(self):
         self.calls: list[dict] = []
         self.down = False
+        self.installed = ["qwen3-vl:4b"]
+        self.pulls: list[str] = []
+        self.pull_ok = True
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if self.down:
             raise httpx.ConnectError("refused")
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": n} for n in self.installed]})
+        if request.url.path == "/api/pull":
+            self.pulls.append(json.loads(request.content)["model"])
+            lines = [{"status": "pulling manifest"},
+                     {"status": "pulling abc", "total": 1000, "completed": 0},
+                     {"status": "pulling abc", "total": 1000, "completed": 500},
+                     {"status": "pulling abc", "total": 1000, "completed": 1000},
+                     {"status": "success"}] if self.pull_ok else [{"error": "no space left on device"}]
+            self.installed += [self.pulls[-1]] if self.pull_ok else []
+            return httpx.Response(200, content="\n".join(json.dumps(x) for x in lines).encode())
         assert request.url.path == "/v1/chat/completions"
         body = json.loads(request.content)
         self.calls.append(body)
@@ -247,6 +261,8 @@ def test_model_server_down_leaves_jobs_pending(client, seafile, conn, env, qwen)
     qwen.down = True
     cur = Curator()
     cur.conn = conn
+    assert cur.step(llm_mod.LlmClient(cur.settings)) == 60  # cannot even check the model: look again soon
+    cur.model_ready = True  # went down after the check: the job goes back untouched
     assert cur.step(llm_mod.LlmClient(cur.settings)) == 300
     rows = conn.execute("SELECT status, attempts FROM llm_jobs WHERE kind = 'caption'").fetchall()
     assert {(r["status"], r["attempts"]) for r in rows} == {("pending", 0)}
@@ -289,8 +305,49 @@ def test_a_job_that_times_out_counts_as_a_failed_attempt(client, seafile, conn, 
     llm_mod.set_transport(httpx.MockTransport(slow))
     cur = Curator()
     cur.conn = conn
+    cur.model_ready = True
     cl = llm_mod.LlmClient(cur.settings)
     for _ in range(3):
         cur.step(cl)
     first = conn.execute("SELECT status, attempts, error FROM llm_jobs ORDER BY priority, rank, id LIMIT 1").fetchone()
     assert first["status"] == "error" and first["attempts"] == 3 and "LLM_TIMEOUT" in first["error"]
+
+
+def test_downloads_a_missing_model_first(client, seafile, conn, env, qwen):
+    _library(client, seafile, conn, env)
+    qwen.installed = ["llava:latest"]
+    qwen.pull_ok = False
+    cur = Curator()
+    cur.conn = conn
+    cl = llm_mod.LlmClient(cur.settings)
+    assert cur.step(cl) == 300 and qwen.calls == []
+    state = json.loads(conn.execute("SELECT value FROM kv WHERE key = 'curator_state'").fetchone()[0])
+    assert state["state"] == "model download failed" and "no space left" in state["reason"]
+
+    qwen.pull_ok = True
+    assert cur.step(cl) == cur.settings.llm_batch_pause  # downloads, then works in the same step
+    assert qwen.pulls == ["qwen3-vl:4b", "qwen3-vl:4b"] and len(qwen.calls) > 0
+    cur.step(cl)
+    assert len(qwen.pulls) == 2  # checked once, not before every batch
+
+
+def test_no_download_without_ollama_or_when_turned_off(client, seafile, conn, env, qwen, monkeypatch):
+    from memories import config
+
+    _library(client, seafile, conn, env)
+    cur = Curator()
+    cur.conn = conn
+    qwen.installed = []
+    monkeypatch.setenv("LLM_AUTO_PULL", "0")
+    config.reset_settings()
+    cur.settings = config.get_settings()
+    assert cur.step(llm_mod.LlmClient(cur.settings)) == 300 and qwen.pulls == []
+    assert "ollama pull qwen3-vl:4b" in json.loads(
+        conn.execute("SELECT value FROM kv WHERE key = 'curator_state'").fetchone()[0])["reason"]
+
+    # A server without Ollama's API (llama-server): no check, straight to work.
+    real = qwen.handler
+    llm_mod.set_transport(httpx.MockTransport(
+        lambda r: httpx.Response(404) if r.url.path.startswith("/api/") else real(r)))
+    assert cur.step(llm_mod.LlmClient(cur.settings)) == cur.settings.llm_batch_pause
+    assert llm_mod._full_name("qwen3-vl") == "qwen3-vl:latest" and llm_mod._full_name("a/b:2b") == "a/b:2b"

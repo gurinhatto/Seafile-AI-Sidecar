@@ -115,6 +115,7 @@ class Settings:
     llm_hibernate_seconds: int = field(default_factory=lambda: _int("LLM_HIBERNATE_SECONDS", 300))
     llm_timeout: int = field(default_factory=lambda: _int("LLM_TIMEOUT", 1800))  # a slow board needs minutes per photo
     llm_image_size: int = field(default_factory=lambda: _int("LLM_IMAGE_SIZE", 448))
+    llm_auto_pull: bool = field(default_factory=lambda: _bool("LLM_AUTO_PULL", True))  # Ollama: download LLM_MODEL if missing
     llm_language: str = field(default_factory=lambda: _env("LLM_LANGUAGE", "English") or "English")
 
     @property

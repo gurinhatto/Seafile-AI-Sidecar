@@ -59,6 +59,12 @@ def parse_json(text: str) -> dict:
     return out
 
 
+def _full_name(name: str) -> str:
+    """Ollama names without a tag mean :latest."""
+    name = name.strip()
+    return name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
+
+
 class LlmClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -66,6 +72,50 @@ class LlmClient:
 
     def close(self) -> None:
         self.http.close()
+
+    # -- the model itself (Ollama only) ---------------------------------------------------
+
+    def model_installed(self) -> bool | None:
+        """True or False on Ollama; None on a server without Ollama's API (llama-server):
+        there the model is whatever the server was started with."""
+        try:
+            r = self.http.get("/api/tags", timeout=30)
+        except httpx.TransportError as e:
+            raise LlmUnavailable(f"{type(e).__name__}: {e}") from None
+        if r.status_code == 404:
+            return None
+        if r.status_code >= 400:
+            raise LlmUnavailable(f"HTTP {r.status_code} from /api/tags")
+        want = _full_name(self.settings.llm_model)
+        names = {_full_name(m.get("name") or m.get("model") or "") for m in r.json().get("models", [])}
+        return want in names
+
+    def pull(self, progress=None) -> None:
+        """Download LLM_MODEL into Ollama. Calls progress(status, completed, total) as it goes."""
+        body = {"model": self.settings.llm_model, "stream": True}
+        # No overall limit (a few GB over a slow link), but a stalled download fails after 10 minutes.
+        timeout = httpx.Timeout(30.0, read=600.0)
+        try:
+            with self.http.stream("POST", "/api/pull", json=body, timeout=timeout) as r:
+                if r.status_code >= 400:
+                    r.read()
+                    raise LlmBadAnswer(f"pull failed: HTTP {r.status_code}: {r.text[:200]}")
+                for line in r.iter_lines():
+                    if not line.strip():
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if msg.get("error"):
+                        raise LlmBadAnswer(f"pull failed: {msg['error']}")
+                    if progress:
+                        progress(msg.get("status", ""), msg.get("completed"), msg.get("total"))
+                    if msg.get("status") == "success":
+                        return
+        except httpx.TransportError as e:
+            raise LlmUnavailable(f"pull interrupted: {type(e).__name__}: {e}") from None
+        raise LlmBadAnswer("pull ended without success")
 
     def ask_json(self, system: str, prompt: str, images: list[Image.Image] | None = None,
                  temperature: float = 0.2, max_tokens: int = 400) -> dict:

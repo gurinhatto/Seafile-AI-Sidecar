@@ -97,9 +97,13 @@ runs as its own pair of containers, at night, in small batches:
 
 ```bash
 docker compose --profile llm up -d
-docker compose exec llm ollama pull qwen3-vl:4b      # about 3.3 GB; once
-docker compose logs -f curator                       # working / resting / hibernating / sleeping
+docker compose logs -f curator     # downloading the model / working / resting / hibernating / sleeping
 ```
+
+On its first start the curator downloads `LLM_MODEL` (qwen3-vl:4b, about 3.3 GB) into
+`./ollama`, with the progress in its log and in `/status`. It is kept there through
+restarts; changing `LLM_MODEL` downloads the new one. `LLM_AUTO_PULL=0` turns this off
+(then `docker compose exec llm ollama pull <model>` by hand).
 
 What it does, in this order:
 1. **Captions** the photos in today's and tomorrow's stories and a few photos of each
