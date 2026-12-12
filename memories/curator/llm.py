@@ -137,6 +137,10 @@ class LlmClient:
             # The server is up but this job is too slow: it counts as a failed attempt, so one
             # heavy photo cannot be retried all night (after MAX_JOB_ATTEMPTS it is set aside).
             raise LlmBadAnswer(f"no answer within {self.settings.llm_timeout} s (LLM_TIMEOUT)") from None
+        except (httpx.RemoteProtocolError, httpx.ReadError) as e:
+            # The server took the request and died while working on it (crash, out of memory):
+            # also an attempt, or a job that kills the server would be retried forever.
+            raise LlmBadAnswer(f"the model server dropped the request: {type(e).__name__}: {e}") from None
         except httpx.TransportError as e:  # refused, reset: the server is down
             raise LlmUnavailable(f"{type(e).__name__}: {e}") from None
         if r.status_code in (502, 503, 504):

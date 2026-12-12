@@ -302,6 +302,13 @@ def test_a_job_that_times_out_counts_as_a_failed_attempt(client, seafile, conn, 
     def slow(request):
         raise httpx.ReadTimeout("slow")
 
+    def crash(request):
+        raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+    llm_mod.set_transport(httpx.MockTransport(crash))
+    with pytest.raises(llm_mod.LlmBadAnswer):
+        llm_mod.LlmClient(Curator().settings).ask_json("s", "p")
+
     llm_mod.set_transport(httpx.MockTransport(slow))
     cur = Curator()
     cur.conn = conn
