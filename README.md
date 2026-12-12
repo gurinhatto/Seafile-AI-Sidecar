@@ -27,7 +27,7 @@ Phone app --HTTPS--> Seafile's Caddy (seafile-caddy)
 | `memories/auth.py`, `seafile.py`, `crypto.py` | Seafile-token login, token check (cached for 5 min), encrypted token storage |
 | `memories/indexer/` | Crawler (change detection by head commit, size and mtime), metadata and date rules, thumbnails, offline places |
 | `memories/timeline.py` | Timeline (keyset paging, bursts), On this day, years, months, days, places |
-| `memories/ai/` | MobileCLIP search and tags, SCRFD + ArcFace faces, HDBSCAN people, LAION aesthetic scores, the job queue |
+| `memories/ai/` | MobileCLIP search and tags, SCRFD + ArcFace faces, HDBSCAN people, LAION aesthetic scores, PP-OCR text, the job queue |
 | `memories/stories/` | Story finders (On this day, trip, event, person, best of, throwback), best-photo picking, ffmpeg video |
 | `memories/api/` | HTTP routes under `/memories/v1` |
 | `memories/worker.py` | Background loop: crawl, index, AI, nightly tasks, renders |
@@ -73,6 +73,10 @@ Important settings in `.env`:
   worker queues it for every photo already indexed.
 - The aesthetic stage (LAION predictor on CLIP ViT-B/32, 89 MB) is optional. It only
   changes which photos stories pick; without it they use sharpness, light and a CLIP prompt.
+- Text in photos (PP-OCR, optional, 10 MB, Latin script: Portuguese, English and 30 more) makes
+  receipts, documents and signs searchable: `/search` lists photos that show every word first,
+  and `/media/{id}` returns the `text`. About 0.2 s for a photo without text on a desktop CPU;
+  slower on the Pi, and longer for pages full of text.
 - Text inside documents is read by the worker only when the Pi is idle, newest first, up to
   `DOC_TEXT_MAX_MB` (25 MB; 0 turns it off). Old .doc/.xls/.ppt files are skipped.
 - Stories: a day with 5 or more photos gets a "Today" or "Yesterday" story unless an
@@ -152,8 +156,7 @@ paging, people clustering and fixes, search, and stories.
 
 ## Not done yet
 
-- OCR stage (PP-OCR, text inside photos): not built (optional in the guide). Scanned PDFs
-  without a text layer are not searchable by content for the same reason.
+- Scanned PDFs without a text layer are not searchable by content (OCR reads photos, not PDFs).
 - "Often opened" file picks: Seafile does not tell the service what you open, so those cards use recently changed files.
 - SSO login (Shibboleth/OAuth): the guide leaves it for later; check the endpoints on your Seafile version.
 - NPU (Phase 5): `ACCEL=npu` only logs a warning and uses the CPU until a vendor backend is added.

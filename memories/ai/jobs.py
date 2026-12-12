@@ -33,6 +33,7 @@ class AIModels:
         self._tags = None
         self._faces = None
         self._aesthetic = None
+        self._ocr = None
         self._loaded = False
 
     def load(self) -> None:
@@ -57,6 +58,11 @@ class AIModels:
         aesthetic = AestheticModel(self.settings)
         if aesthetic.ready:
             self._aesthetic = aesthetic
+        from .ocr import OcrModel
+
+        ocr = OcrModel(self.settings)
+        if ocr.ready:
+            self._ocr = ocr
 
     def enabled_stages(self) -> list[str]:
         self.load()
@@ -67,6 +73,8 @@ class AIModels:
             out.append("faces")
         if self._aesthetic is not None:
             out.append("aesthetic")
+        if self._ocr is not None:
+            out.append("ocr")
         return out
 
 
@@ -129,6 +137,8 @@ def run_one(conn: sqlite3.Connection, models: AIModels, allow_backfill: bool) ->
         elif job["stage"] == "aesthetic":
             score = models._aesthetic.score(img)
             conn.execute("UPDATE media SET aesthetic = ? WHERE id = ?", (round(score, 3), job["media_id"]))
+        elif job["stage"] == "ocr":
+            store_text(conn, job["media_id"], job["model_version"], models._ocr.text(img))
         conn.execute("UPDATE jobs SET status = 'done', error = NULL, updated_at = ? WHERE id = ?", (now(), job["id"]))
     except Exception as e:
         attempts = job["attempts"] + 1
@@ -139,6 +149,19 @@ def run_one(conn: sqlite3.Connection, models: AIModels, allow_backfill: bool) ->
             (status, attempts, f"{type(e).__name__}: {e}"[:500], now(), job["id"]),
         )
     return True
+
+
+def store_text(conn: sqlite3.Connection, media_id: int, model_version: str, text: str) -> None:
+    """Save a photo's OCR text; a photo without text keeps an empty row (so it is not read again)."""
+    with transaction(conn):
+        conn.execute("DELETE FROM media_fts WHERE rowid = ?", (media_id,))
+        if text:
+            conn.execute("INSERT INTO media_fts (rowid, body) VALUES (?, ?)", (media_id, text))
+        conn.execute(
+            """INSERT INTO media_text (media_id, model_version, text) VALUES (?, ?, ?)
+               ON CONFLICT(media_id) DO UPDATE SET model_version = excluded.model_version, text = excluded.text""",
+            (media_id, model_version, text),
+        )
 
 
 def _embed(conn: sqlite3.Connection, job: sqlite3.Row, img: Image.Image, models: AIModels) -> None:

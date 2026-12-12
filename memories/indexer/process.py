@@ -20,7 +20,7 @@ from .geo import Geocoder
 
 log = logging.getLogger(__name__)
 
-AI_STAGES = ("embed", "faces", "aesthetic")
+AI_STAGES = ("embed", "faces", "aesthetic", "ocr")
 BACKFILL_AGE_SECONDS = 30 * 86400
 
 
@@ -123,7 +123,7 @@ def _index(conn: sqlite3.Connection, row: sqlite3.Row, client: SeafileClient, se
 
 def stage_versions(settings: Settings) -> dict[str, str]:
     return {"embed": settings.clip_model_version, "faces": settings.face_model_version,
-            "aesthetic": settings.aesthetic_model_version}
+            "aesthetic": settings.aesthetic_model_version, "ocr": settings.ocr_model_version}
 
 
 def enqueue_ai_jobs(conn: sqlite3.Connection, media_id: int, mtime: int | None, settings: Settings) -> None:

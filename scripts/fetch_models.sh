@@ -9,6 +9,8 @@
 #     Fine for a private home server; replace them if you ever share the app.
 #   LAION aesthetic predictor (optional, 89 MB): OpenAI CLIP ViT-B/32 image encoder (MIT,
 #     int8 ONNX export by Xenova) plus LAION's linear head (MIT). Skip it with NO_AESTHETIC=1.
+#   PP-OCR (optional, 10 MB): PaddleOCR text detector and Latin-script recogniser (Apache-2.0,
+#     ONNX export by monkt), for text in photos. Skip it with NO_OCR=1.
 set -euo pipefail
 DEST="${1:-/opt/memories/models}"
 mkdir -p "$DEST/mobileclip_s0" "$DEST/faces"
@@ -38,5 +40,17 @@ if [ "${NO_AESTHETIC:-0}" != "1" ]; then
     https://github.com/LAION-AI/aesthetic-predictor/raw/main/sa_0_4_vit_b_32_linear.pth
   echo "c7b14cead230694acc7b9447974d3cad78003c72da032e402a303b6c2429e85f  $DEST/aesthetic/sa_0_4_vit_b_32_linear.pth" | sha256sum -c -
 fi
-ls -la "$DEST/mobileclip_s0" "$DEST/faces" "$DEST"/aesthetic 2>/dev/null || true
+if [ "${NO_OCR:-0}" != "1" ]; then
+  mkdir -p "$DEST/ocr"
+  OCR=https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65
+  curl -fSL -o "$DEST/ocr/det.onnx" "$OCR/detection/v3/det.onnx"
+  curl -fSL -o "$DEST/ocr/rec.onnx" "$OCR/languages/latin/rec.onnx"
+  curl -fSL -o "$DEST/ocr/dict.txt" "$OCR/languages/latin/dict.txt"
+  sha256sum -c - <<SUMS
+ee40e80071ba3a320d4efda75f3e22047a7d049e9bf7bcaaf9daea23fc21b935  $DEST/ocr/det.onnx
+614ffc2d6d3902d360fad7f1b0dd455ee45e877069d14c4e51a99dc4ef144409  $DEST/ocr/rec.onnx
+3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff  $DEST/ocr/dict.txt
+SUMS
+fi
+ls -la "$DEST/mobileclip_s0" "$DEST/faces" "$DEST"/aesthetic "$DEST"/ocr 2>/dev/null || true
 echo "Models ready. Restart the worker and the API."

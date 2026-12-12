@@ -11,6 +11,8 @@ import base64
 import sqlite3
 from typing import Any
 
+from .fts import fts_query
+
 VIDEO = {"mp4", "mov", "mkv", "avi", "webm", "m4v", "3gp"}
 DOCUMENT = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "odt", "ods", "odp", "rtf"}
 IMAGE = {"jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp"}
@@ -169,11 +171,6 @@ def search(conn: sqlite3.Connection, user_id: int, q: str, limit: int = 100) -> 
     return out
 
 
-def _fts_query(words: list[str]) -> str:
-    """Each word as a quoted prefix term: user text can never be FTS syntax."""
-    return " ".join('"' + w.replace('"', '""') + '"*' for w in words)
-
-
 def _text_matches(conn: sqlite3.Connection, user_id: int, words: list[str], limit: int) -> list[dict[str, Any]]:
     try:
         rows = conn.execute(
@@ -183,7 +180,7 @@ def _text_matches(conn: sqlite3.Connection, user_id: int, words: list[str], limi
                 LEFT JOIN repos r ON r.user_id = f.user_id AND r.repo_id = f.repo_id
                 WHERE file_fts MATCH ? AND f.user_id = ?
                 ORDER BY bm25(file_fts) LIMIT ?""",
-            (_fts_query(words), user_id, limit),
+            (fts_query(words), user_id, limit),
         ).fetchall()
     except sqlite3.OperationalError:  # e.g. a word made only of punctuation
         return []

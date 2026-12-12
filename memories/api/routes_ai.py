@@ -19,6 +19,7 @@ from ..ai.search import shared_index as _index
 from ..auth import CurrentUser, current_user, get_db
 from ..config import get_settings
 from ..db import transaction
+from ..fts import fts_query
 
 router = APIRouter(tags=["ai"])
 
@@ -58,6 +59,23 @@ def structured(conn: sqlite3.Connection, user_id: int, q: str) -> bool:
             continue
         return False
     return True
+
+
+def text_in_photo_hits(conn: sqlite3.Connection, user_id: int, q: str, allowed: set[int] | None, limit: int) -> list[int]:
+    """Photos whose OCR text contains every word, best match first."""
+    words = _words(q)
+    if not words:
+        return []
+    try:
+        rows = conn.execute(
+            f"""SELECT m.id FROM media_fts JOIN media m ON m.id = media_fts.rowid
+                WHERE media_fts MATCH ? AND m.user_id = ? AND {tl.VISIBLE}
+                ORDER BY bm25(media_fts) LIMIT ?""",
+            (fts_query(words), user_id, limit * 4),
+        ).fetchall()
+    except sqlite3.OperationalError:  # a word made only of punctuation
+        return []
+    return [r[0] for r in rows if allowed is None or r[0] in allowed][:limit]
 
 
 def tag_hits(conn: sqlite3.Connection, user_id: int, tag: str, allowed: set[int] | None, limit: int) -> list[int]:
@@ -154,6 +172,11 @@ def search(
     if not hits and mode == "semantic":  # no model yet, or no photo embedded yet: match words instead
         mode = "text"
         hits = [(mid, 0.0) for mid in text_search(conn, user.id, q, allowed, limit)]
+    if mode != "tag":  # photos that show the words (receipts, signs, documents) come first
+        in_photo = text_in_photo_hits(conn, user.id, q, allowed, limit)
+        if in_photo:
+            seen = set(in_photo)
+            hits = ([(mid, 1.0) for mid in in_photo] + [h for h in hits if h[0] not in seen])[:limit]
     rows = [r for r in tl.list_media(conn, user.id, [mid for mid, _ in hits])
             if r["status"] == "indexed" and r["dup_of"] is None]
     scores = dict(hits)

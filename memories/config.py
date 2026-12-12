@@ -93,6 +93,10 @@ class Settings:
     aesthetic_image_model: str = field(default_factory=lambda: _env("AESTHETIC_IMAGE_MODEL", "aesthetic/vision_model.onnx") or "")
     aesthetic_head: str = field(default_factory=lambda: _env("AESTHETIC_HEAD", "aesthetic/sa_0_4_vit_b_32_linear.pth") or "")
     aesthetic_model_version: str = field(default_factory=lambda: _env("AESTHETIC_MODEL_VERSION", "laion-sa-b32-v1") or "")
+    ocr_det_model: str = field(default_factory=lambda: _env("OCR_DET_MODEL", "ocr/det.onnx") or "")
+    ocr_rec_model: str = field(default_factory=lambda: _env("OCR_REC_MODEL", "ocr/rec.onnx") or "")
+    ocr_dict: str = field(default_factory=lambda: _env("OCR_DICT", "ocr/dict.txt") or "")
+    ocr_model_version: str = field(default_factory=lambda: _env("OCR_MODEL_VERSION", "ppocr-det3-latin5-v1") or "")
 
     @property
     def db_path(self) -> Path:

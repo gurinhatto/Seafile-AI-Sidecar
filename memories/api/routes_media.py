@@ -99,6 +99,8 @@ def get_media(media_id: int, user: CurrentUser = Depends(current_user), conn: sq
     out = tl.media_list(conn, [row])[0]
     out["status"] = row["status"]
     out["tag_scores"] = [dict(r) for r in conn.execute("SELECT label, score FROM tags WHERE media_id = ? ORDER BY score DESC", (media_id,))]
+    text = conn.execute("SELECT text FROM media_text WHERE media_id = ?", (media_id,)).fetchone()
+    out["text"] = text["text"] if text and text["text"] else None  # OCR, when the model is installed
     out["faces"] = [
         {"id": r["id"], "person_id": r["person_id"], "box": [r["x"], r["y"], r["w"], r["h"]]}
         for r in conn.execute("SELECT * FROM faces WHERE media_id = ? AND removed = 0", (media_id,))
