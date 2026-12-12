@@ -5,6 +5,9 @@
 - Compares size and mtime per file; changed files are re-indexed.
 - Files that disappear become 'missing' (not deleted) so moves and renames keep
   their people, tags and story decisions when the file is seen again.
+- The apps' recycle bin (/.orangedrive-trash/) is never indexed: a trashed photo goes
+  missing, and moving it back restores it.
+- When an original goes missing, its hidden exact copy becomes the visible photo.
 """
 
 from __future__ import annotations
@@ -13,9 +16,11 @@ import logging
 import sqlite3
 from dataclasses import dataclass, field
 
+from ..config import get_settings
 from ..db import kv_get, kv_set, now, transaction
 from ..files import drop_repo_files, sync_repo_files
 from ..seafile import SeafileAuthError, SeafileClient
+from ..trash import in_trash
 from .metadata import media_kind
 
 log = logging.getLogger(__name__)
@@ -44,8 +49,8 @@ def crawl_user(conn: sqlite3.Connection, user_id: int, client: SeafileClient, fo
     repos = client.list_repos()
     seen_repo_ids: set[str] = set()
     known = {r["repo_id"]: r for r in conn.execute("SELECT * FROM repos WHERE user_id = ?", (user_id,))}
-    # Libraries crawled before the files index existed are walked once more.
-    files_key = f"files_index_v1:{user_id}"
+    # Walk every library once more when the crawl rules change (v1: files index, v2: recycle bin).
+    files_key = f"crawl_v2:{user_id}"
     force = force or kv_get(conn, files_key) is None
 
     for repo in repos:
@@ -69,7 +74,7 @@ def crawl_user(conn: sqlite3.Connection, user_id: int, client: SeafileClient, fo
         if prev and prev["head_commit"] == marker and not force:
             continue
         try:
-            all_files = list(client.list_files_recursive(rid))
+            all_files = [f for f in client.list_files_recursive(rid) if not in_trash(f["path"])]
         except SeafileAuthError:
             raise
         except Exception as e:  # one broken library must not stop the others
@@ -109,7 +114,7 @@ def _sync_repo(conn: sqlite3.Connection, user_id: int, repo_id: str, files: list
     existing = {
         r["path"]: r
         for r in conn.execute(
-            "SELECT id, path, size, mtime, status, indexed_at FROM media WHERE user_id = ? AND repo_id = ?",
+            "SELECT id, path, size, mtime, status, indexed_at, content_hash FROM media WHERE user_id = ? AND repo_id = ?",
             (user_id, repo_id),
         )
     }
@@ -139,11 +144,43 @@ def _sync_repo(conn: sqlite3.Connection, user_id: int, repo_id: str, files: list
                 "UPDATE media SET status = ?, missing_since = NULL WHERE id = ?",
                 ("indexed" if row["indexed_at"] else "new", row["id"]),
             )
+            _hide_if_copy(conn, user_id, row)
             stats.returned += 1
+    gone = []
     for path, row in existing.items():
         if path not in seen and row["status"] != "missing":
             conn.execute("UPDATE media SET status = 'missing', missing_since = ? WHERE id = ?", (t, row["id"]))
+            gone.append(row["id"])
             stats.missing += 1
+    _promote_copies(conn, gone)
+
+
+def _promote_copies(conn: sqlite3.Connection, gone: list[int]) -> None:
+    """An original went missing (deleted, trashed): its oldest visible copy takes its place."""
+    from .process import enqueue_ai_jobs
+
+    for mid in gone:
+        copy = conn.execute(
+            "SELECT id, mtime FROM media WHERE dup_of = ? AND status = 'indexed' ORDER BY id LIMIT 1", (mid,)
+        ).fetchone()
+        if copy is None:
+            continue
+        conn.execute("UPDATE media SET dup_of = NULL WHERE id = ?", (copy["id"],))
+        conn.execute("UPDATE media SET dup_of = ? WHERE dup_of = ?", (copy["id"], mid))
+        enqueue_ai_jobs(conn, copy["id"], copy["mtime"], get_settings())  # copies had no AI results
+
+
+def _hide_if_copy(conn: sqlite3.Connection, user_id: int, row: sqlite3.Row) -> None:
+    """A photo back from the bin whose copy took its place stays hidden as that copy's duplicate."""
+    if not row["content_hash"]:
+        return
+    other = conn.execute(
+        """SELECT MIN(id) AS id FROM media WHERE user_id = ? AND content_hash = ? AND id != ?
+           AND status = 'indexed' AND dup_of IS NULL""",
+        (user_id, row["content_hash"], row["id"]),
+    ).fetchone()["id"]
+    if other is not None:
+        conn.execute("UPDATE media SET dup_of = ? WHERE id = ?", (other, row["id"]))
 
 
 def purge_missing(conn: sqlite3.Connection, older_than_days: int = 30) -> int:

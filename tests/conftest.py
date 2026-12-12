@@ -85,7 +85,17 @@ class FakeSeafile:
                             out.append({"type": "file", "name": name, "parent_dir": parent or "/",
                                         "size": len(f.data), "mtime": f.mtime, "id": "x"})
                     return httpx.Response(200, json=out)
-                return httpx.Response(400)
+                # One folder level: its files and sub-folders; 404 when the folder does not exist.
+                base = q.get("p", "/").rstrip("/")
+                under = [fp[len(base) + 1:] for (rid, fp) in self.files if rid == repo_id and fp.startswith(base + "/")]
+                if not under:
+                    return httpx.Response(404, json={"error_msg": "Folder not found"})
+                if request.method == "DELETE":
+                    for fp in [fp for (rid, fp) in self.files if rid == repo_id and fp.startswith(base + "/")]:
+                        del self.files[(repo_id, fp)]
+                    return httpx.Response(200, json="success")
+                names = {u.split("/", 1)[0]: ("dir" if "/" in u else "file") for u in under}
+                return httpx.Response(200, json=[{"type": t, "name": n} for n, t in sorted(names.items())])
             if path.endswith("/file/"):
                 fp = q["p"]
                 if (repo_id, fp) not in self.files:

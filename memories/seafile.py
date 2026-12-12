@@ -141,6 +141,12 @@ class SeafileClient:
     def list_dir(self, repo_id: str, path: str) -> list[dict[str, Any]]:
         return self._json("GET", f"/api2/repos/{repo_id}/dir/", params={"p": path})
 
+    def delete_dir(self, repo_id: str, path: str) -> None:
+        """Delete a folder (used only by the optional bin purge)."""
+        resp = self._request("DELETE", f"/api2/repos/{repo_id}/dir/", params={"p": path})
+        if resp.status_code >= 400:
+            raise SeafileError(f"delete failed: HTTP {resp.status_code}")
+
     def list_files_recursive(self, repo_id: str) -> Iterator[dict[str, Any]]:
         """Yield every file as {path, size, mtime}.
 

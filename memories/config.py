@@ -63,6 +63,9 @@ class Settings:
     crawl_interval_seconds: int = field(default_factory=lambda: _int("CRAWL_INTERVAL_SECONDS", 600))
     idle_load_threshold: float = field(default_factory=lambda: _float("IDLE_LOAD_THRESHOLD", 2.0))
     max_job_attempts: int = field(default_factory=lambda: _int("MAX_JOB_ATTEMPTS", 3))
+    # Delete the apps' recycle-bin folders older than this many days, nightly. 0 (default)
+    # keeps the service read-only; the apps purge the bin themselves when they start.
+    trash_purge_days: int = field(default_factory=lambda: _int("TRASH_PURGE_DAYS", 0))
     # Read text inside documents up to this size for file search; 0 turns it off.
     doc_text_max_mb: int = field(default_factory=lambda: _int("DOC_TEXT_MAX_MB", 25))
     nightly_hour: int = field(default_factory=lambda: _int("NIGHTLY_HOUR", 2))

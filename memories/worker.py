@@ -19,7 +19,7 @@ import signal
 import time
 from datetime import date, datetime, timedelta
 
-from . import crypto, doctext, suggestions, taglist
+from . import crypto, doctext, suggestions, taglist, trash
 from .ai import people as people_mod
 from .ai.jobs import AIModels, ensure_jobs, is_idle, reset_running, run_one
 from .auth import forget_token
@@ -196,6 +196,33 @@ class Worker:
                 c.close()
         return True
 
+    # -- recycle bin -------------------------------------------------------------------
+
+    def purge_trash(self) -> int:
+        """Delete the apps' expired bin folders (opt-in: TRASH_PURGE_DAYS)."""
+        if not self._seafile_ok():
+            return 0
+        deleted = 0
+        for user in self._users():
+            token = self._token(user)
+            if token is None:
+                continue
+            repos = [r["repo_id"] for r in self.conn.execute(
+                "SELECT repo_id FROM repos WHERE user_id = ? AND encrypted = 0", (user["id"],))]
+            try:
+                with SeafileClient(token) as sf:
+                    for rid in repos:
+                        done = trash.purge_repo(sf, rid, self.settings.trash_purge_days)
+                        if done:
+                            log.info("purged %d expired bin folders in library %s", len(done), rid)
+                        deleted += len(done)
+            except SeafileAuthError:
+                forget_token(self.conn, user["id"], needs_login=True)
+            except SeafileUnavailable:
+                self._seafile_down()
+                break
+        return deleted
+
     # -- nightly ---------------------------------------------------------------------
 
     def nightly_if_due(self) -> None:
@@ -224,6 +251,8 @@ class Worker:
                 log.exception("suggestions for user %s failed", uid)
         self.conn.execute("DELETE FROM kv WHERE key LIKE 'stories_built:%' AND CAST(value AS INTEGER) < ?", (now() - 7 * 86400,))
         log.info("purged %d long-missing items", purge_missing(self.conn))
+        if self.settings.trash_purge_days > 0:
+            self.purge_trash()
         try:
             backup(self.settings)
         except Exception:

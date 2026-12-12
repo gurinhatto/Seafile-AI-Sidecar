@@ -77,6 +77,12 @@ Important settings in `.env`:
   receipts, documents and signs searchable: `/search` lists photos that show every word first,
   and `/media/{id}` returns the `text`. About 0.2 s for a photo without text on a desktop CPU;
   slower on the Pi, and longer for pages full of text.
+- Recycle bin: the apps delete by moving items into `/.orangedrive-trash/<epoch ms>~<folder>/`.
+  Nothing in it is indexed, so a trashed item leaves the timeline, albums, tags, places,
+  search and file counts, and comes back with its people and tags when moved back. When a
+  trashed photo had an exact copy, the copy becomes the visible photo. `TRASH_PURGE_DAYS=30`
+  also deletes expired bin folders nightly; it is off by default because it is the only
+  write the service makes to Seafile (the apps purge the bin themselves on start-up).
 - Text inside documents is read by the worker only when the Pi is idle, newest first, up to
   `DOC_TEXT_MAX_MB` (25 MB; 0 turns it off). Old .doc/.xls/.ppt files are skipped.
 - Stories: a day with 5 or more photos gets a "Today" or "Yesterday" story unless an
