@@ -79,11 +79,13 @@ class FakeQwen:
                      {"status": "success"}] if self.pull_ok else [{"error": "no space left on device"}]
             self.installed += [self.pulls[-1]] if self.pull_ok else []
             return httpx.Response(200, content="\n".join(json.dumps(x) for x in lines).encode())
-        assert request.url.path == "/v1/chat/completions"
+        assert request.url.path in ("/v1/chat/completions", "/api/chat")
+        native = request.url.path == "/api/chat"
         body = json.loads(request.content)
         self.calls.append(body)
-        user = body["messages"][1]["content"]
-        if isinstance(user, list):  # a photo: caption
+        msg = body["messages"][1]
+        user = msg["content"]
+        if isinstance(user, list) or msg.get("images"):  # a photo: caption
             answer = {"caption": "A red lighthouse at sunset by the sea",
                       "tags": ["sunset", "Sea", "lighthouse", "beach"], "wrong": ["document", "sunset"]}
         elif "album holds" in user:
@@ -93,6 +95,8 @@ class FakeQwen:
             answer = {"title": "Golden evenings by the lighthouse", "subtitle": "Inhambane, July 2024",
                       "captions": {f"[{i}]": f"Moment {i}" for i in ids} | {"999999": "not in the story"}}
         text = "<think>ok</think>" + json.dumps(answer)
+        if native:
+            return httpx.Response(200, json={"message": {"role": "assistant", "content": text}, "done": True})
         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": text}}]})
 
 
@@ -102,6 +106,7 @@ def qwen(env, monkeypatch):
     monkeypatch.setenv("LLM_MODEL", "qwen3-vl:4b")
     monkeypatch.setenv("LLM_WINDOW", "always")
     monkeypatch.setenv("LLM_BATCH_SIZE", "50")
+    monkeypatch.setenv("LLM_THREADS", "6")
     from memories import config
 
     config.reset_settings()
@@ -178,7 +183,9 @@ def test_curator_end_to_end(client, seafile, conn, env, qwen):
     assert cur.step(cl) == cur.settings.llm_batch_pause
     assert cur.step(cl) == 300  # idle: nothing left
     assert queue.stats(conn, uid) == {"caption_done": 8, "story_done": 1, "person_done": 1}
-    assert len([c for c in qwen.calls if isinstance(c["messages"][1]["content"], list)]) == 8
+    photos = [c for c in qwen.calls if c["messages"][1].get("images")]
+    assert len(photos) == 8 and all(c["options"]["num_thread"] == 6 for c in qwen.calls)
+    assert all(c["format"] == "json" for c in qwen.calls)
 
     # Tags: sunset confirmed (the model's "wrong" does not undo its own tag), beach added,
     # document rejected, unknown words ("lighthouse") left to the caption; "Sea" maps to beach.
@@ -357,4 +364,5 @@ def test_no_download_without_ollama_or_when_turned_off(client, seafile, conn, en
     llm_mod.set_transport(httpx.MockTransport(
         lambda r: httpx.Response(404) if r.url.path.startswith("/api/") else real(r)))
     assert cur.step(llm_mod.LlmClient(cur.settings)) == cur.settings.llm_batch_pause
+    assert qwen.calls and all("choices" not in c and "response_format" in c for c in qwen.calls)  # OpenAI style
     assert llm_mod._full_name("qwen3-vl") == "qwen3-vl:latest" and llm_mod._full_name("a/b:2b") == "a/b:2b"

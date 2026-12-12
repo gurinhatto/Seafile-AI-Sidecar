@@ -69,6 +69,9 @@ class LlmClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.http = httpx.Client(base_url=settings.llm_url, timeout=settings.llm_timeout, transport=_transport)
+        # Set by model_installed(): on Ollama the curator uses its own /api/chat, which takes
+        # options the OpenAI-style endpoint ignores (the thread count above all).
+        self.ollama = False
 
     def close(self) -> None:
         self.http.close()
@@ -83,9 +86,11 @@ class LlmClient:
         except httpx.TransportError as e:
             raise LlmUnavailable(f"{type(e).__name__}: {e}") from None
         if r.status_code == 404:
+            self.ollama = False
             return None
         if r.status_code >= 400:
             raise LlmUnavailable(f"HTTP {r.status_code} from /api/tags")
+        self.ollama = True
         want = _full_name(self.settings.llm_model)
         names = {_full_name(m.get("name") or m.get("model") or "") for m in r.json().get("models", [])}
         return want in names
@@ -119,20 +124,41 @@ class LlmClient:
 
     def ask_json(self, system: str, prompt: str, images: list[Image.Image] | None = None,
                  temperature: float = 0.2, max_tokens: int = 400) -> dict:
-        content: list[dict] | str = prompt
-        if images:
-            content = [{"type": "image_url", "image_url": {"url": image_url(im, self.settings.llm_image_size)}}
-                       for im in images] + [{"type": "text", "text": prompt}]
-        body = {
-            "model": self.settings.llm_model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": False,
-            "response_format": {"type": "json_object"},
-        }
+        size = self.settings.llm_image_size
+        if self.ollama:
+            # Ollama's own API: images as bare base64, and options such as num_thread. Without
+            # num_thread Ollama counts every core of the board, not the ones its container may
+            # use, and the extra threads wait on each other (8 threads on 2 cores: ~10x slower).
+            user: dict = {"role": "user", "content": prompt}
+            if images:
+                user["images"] = [image_url(im, size).split(",", 1)[1] for im in images]
+            options: dict = {"temperature": temperature, "num_predict": max_tokens}
+            if self.settings.llm_threads > 0:
+                options["num_thread"] = self.settings.llm_threads
+            path = "/api/chat"
+            body = {
+                "model": self.settings.llm_model,
+                "messages": [{"role": "system", "content": system}, user],
+                "stream": False,
+                "format": "json",
+                "options": options,
+            }
+        else:
+            content: list[dict] | str = prompt
+            if images:
+                content = [{"type": "image_url", "image_url": {"url": image_url(im, size)}}
+                           for im in images] + [{"type": "text", "text": prompt}]
+            path = "/v1/chat/completions"
+            body = {
+                "model": self.settings.llm_model,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": False,
+                "response_format": {"type": "json_object"},
+            }
         try:
-            r = self.http.post("/v1/chat/completions", json=body)
+            r = self.http.post(path, json=body)
         except httpx.TimeoutException:
             # The server is up but this job is too slow: it counts as a failed attempt, so one
             # heavy photo cannot be retried all night (after MAX_JOB_ATTEMPTS it is set aside).
@@ -150,7 +176,8 @@ class LlmClient:
         if r.status_code >= 400:
             raise LlmBadAnswer(f"HTTP {r.status_code}: {r.text[:200]}")
         try:
-            text = r.json()["choices"][0]["message"]["content"]
+            data = r.json()
+            text = data["message"]["content"] if self.ollama else data["choices"][0]["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError):
             raise LlmBadAnswer(f"unexpected reply: {r.text[:200]}") from None
         return parse_json(text)

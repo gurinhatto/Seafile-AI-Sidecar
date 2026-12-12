@@ -82,10 +82,10 @@ services:
       OLLAMA_MAX_LOADED_MODELS: "1"
     networks:
       - seafile-net                  # no ports published: only the curator talks to it
-    # Only the fast cores (the two Cortex-A76 on the Orange Pi 4 Pro; check `lscpu -e` for the
-    # highest MAXMHZ). Mixed with slow cores the model runs at the slow cores' pace. It shares
-    # them with the API, but only at night, and the curator stops feeding it when the board is busy.
-    cpuset: "6,7"
+    # Six of the eight cores (both Cortex-A76 and four A55 on the Orange Pi 4 Pro); 0 and 1 stay
+    # free for Seafile and MariaDB. Keep LLM_THREADS (curator, below) equal to the number of
+    # cores here: Ollama on its own starts one thread per core of the whole board.
+    cpuset: "2-7"
     mem_limit: 6g
     oom_score_adj: 800               # if memory runs out, the kernel kills this, not MariaDB
     logging: *logging
@@ -96,6 +96,7 @@ services:
     command: ["curator"]
     environment:
       LLM_URL: "http://llm:11434"
+      LLM_THREADS: "6"               # = the cores in the llm service's cpuset
     # It only waits on the model and writes a little to the database.
     cpuset: "0-3"
     cpus: "0.5"

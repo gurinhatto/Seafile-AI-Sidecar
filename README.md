@@ -123,6 +123,9 @@ When it runs: inside `LLM_WINDOW` (01:00-06:30), batches of `LLM_BATCH_SIZE` (4)
 hibernates for `LLM_HIBERNATE_SECONDS` and looks again. The model server unloads the
 model after 10 idle minutes, so the RAM is back by day; it has `mem_limit: 6g` and a
 high OOM score, so if memory ever runs out the kernel kills it, never MariaDB.
+The model server runs on cores 2-7 with `LLM_THREADS=6`; keep the two equal. Without
+`LLM_THREADS` Ollama starts one thread per core of the whole board, and the threads it
+cannot run slow the rest down about tenfold.
 Check the license of the model you pull (Qwen3-VL 2B/4B/8B: Apache-2.0).
 
 The first sign-in starts indexing: the worker crawls every 10 minutes, or right away
