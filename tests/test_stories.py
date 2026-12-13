@@ -161,3 +161,41 @@ def test_small_young_library_still_gets_stories(conn):
     hl = builder.stories_recent_highlights(conn, u, d)
     assert [s.title for s in hl] == ["Recent highlights"] and len({c.taken.date() for c in hl[0].items}) == 3
     assert builder.stories_rediscover(conn, u, d)[0].subtitle == "Rediscover this day"
+
+
+def test_on_this_day_over_months_and_years(conn):
+    from datetime import date as _date
+
+    from memories import timeline
+
+    u = add_user(conn, "otd@x")
+    n = iter(range(1, 10_000))
+
+    def day(ts_day, count):
+        return [add_media(conn, u, f"{ts_day}T1{h}:00:00", phash=next(n) * 1_000_003, sharpness=150.0)
+                for h in range(count)]
+
+    day("2026-11-13", 5)   # 1 month ago today
+    day("2026-09-13", 6)   # 3 months ago today
+    day("2026-08-13", 2)   # too few
+    day("2025-12-13", 4)   # 1 year ago today
+    day("2024-12-13", 4)   # 2 years ago today
+
+    d = _date(2026, 12, 13)
+    months = builder.stories_months_ago(conn, u, d)
+    assert [(s.title, s.type) for s in months] == [("3 months ago today", "on_this_day"), ("1 month ago today", "on_this_day")]
+    years = builder.stories_through_the_years(conn, u, d)
+    assert [(s.title, s.subtitle) for s in years] == [("13 December through the years", "2024–2025")]
+    assert {c.taken.year for c in years[0].items} == {2024, 2025}
+
+    builder.build_stories(conn, u, d)
+    titles = {r[0] for r in conn.execute("SELECT title FROM stories WHERE for_date = ?", (d.isoformat(),))}
+    assert {"1 year ago today", "2 years ago today", "13 December through the years",
+            "1 month ago today", "3 months ago today"} <= titles
+
+    # The On this day endpoint has the months too (3 photos or more), newest first.
+    otd = timeline.on_this_day(conn, u, d)
+    assert list(otd["years"]) == ["2025", "2024"] and list(otd["months"]) == ["2026-11", "2026-09"]
+    # The 31st: months without that day are skipped, not moved.
+    assert timeline.months_back(_date(2026, 12, 31), 1) is None and timeline.months_back(_date(2026, 3, 31), 1) is None
+    assert timeline.months_back(_date(2026, 1, 15), 2) == _date(2025, 11, 15)

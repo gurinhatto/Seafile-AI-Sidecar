@@ -205,7 +205,40 @@ def on_this_day(conn: sqlite3.Connection, user_id: int, d: date) -> dict[str, An
     tags = tags_for(conn, [r["id"] for r in rows])
     # Contract: {"years": {"2025": [Media], ...}}, newest year first.
     years = {str(y): collapse_bursts(v, tags) for y, v in sorted(by_year.items(), reverse=True)}
-    return {"date": d.isoformat(), "window_days": window, "years": years}
+    return {"date": d.isoformat(), "window_days": window, "years": years, "months": _months_ago(conn, user_id, d)}
+
+
+MONTHS_BACK = 11  # 12 months back is the same date a year ago: that is in "years"
+MONTH_MIN_PHOTOS = 3
+
+
+def months_back(d: date, k: int) -> date | None:
+    """The same day of the month k months earlier; None when that month has no such day (31st, 29 Feb)."""
+    y, m = d.year, d.month - k
+    while m <= 0:
+        m, y = m + 12, y - 1
+    try:
+        return date(y, m, d.day)
+    except ValueError:
+        return None
+
+
+def _months_ago(conn: sqlite3.Connection, user_id: int, d: date) -> dict[str, list[dict[str, Any]]]:
+    """{"2026-11": [Media], ...}: photos taken on this day of the month in each of the last 11
+    months, newest first; months with fewer than 3 photos are left out."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for k in range(1, MONTHS_BACK + 1):
+        day = months_back(d, k)
+        if day is None:
+            continue
+        rows = conn.execute(
+            f"""SELECT m.* FROM media m WHERE m.user_id = ? AND {VISIBLE} AND m.is_screenshot = 0
+                AND substr(m.taken_local, 1, 10) = ? ORDER BY m.taken_local DESC""",
+            (user_id, day.isoformat()),
+        ).fetchall()
+        if len(rows) >= MONTH_MIN_PHOTOS:
+            out[day.isoformat()[:7]] = collapse_bursts(rows, tags_for(conn, [r["id"] for r in rows]))
+    return out
 
 
 # -- groupings ------------------------------------------------------------------

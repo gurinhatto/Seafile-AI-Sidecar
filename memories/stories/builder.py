@@ -456,6 +456,61 @@ def stories_theme(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story
                   f"{t['first']}–{t['last']}", items, 0.75, extra={"label": t["label"]})]
 
 
+# -- On this day, over the months and across the years -------------------------------------
+
+MONTH_STORIES = 2   # at most this many "N months ago today" stories a day
+
+
+def stories_months_ago(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    """"1 month ago today", "3 months ago today": the same day of the month in the last 11 months.
+    The two with the most photos; the same date a year ago belongs to On this day."""
+    from ..timeline import MONTHS_BACK, months_back
+
+    found = []
+    for k in range(1, MONTHS_BACK + 1):
+        day = months_back(d, k)
+        if day is None:
+            continue
+        lo, hi = _day_range(day, day)
+        cands = candidates(conn, user_id, "m.taken_local BETWEEN ? AND ?", (lo, hi))
+        items = pick_best(cands, n_min=SMALL_MIN_PHOTOS - 1, n_max=20)
+        if items:
+            found.append((len(cands), k, day, cands, items))
+    out = []
+    for _, k, day, cands, items in sorted(found, key=lambda f: (-f[0], f[1]))[:MONTH_STORIES]:
+        place = Counter(c.place for c in cands if c.place).most_common(1)
+        sub = _city(place[0][0]) if place else f"{calendar.day_name[day.weekday()]}, {day.day} {calendar.month_name[day.month]}"
+        title = "1 month ago today" if k == 1 else f"{k} months ago today"
+        out.append(Story("on_this_day", f"months:{day.isoformat()}", title, sub, items, weight=0.95 + 0.01 * k))
+    return out
+
+
+def stories_through_the_years(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    """This date across every earlier year in one story, when at least two years have photos."""
+    days = [d.strftime("%m-%d")]
+    if d.month == 2 and d.day == 28 and not calendar.isleap(d.year):
+        days.append("02-29")
+    marks = ",".join("?" * len(days))
+    cands = candidates(conn, user_id, f"substr(m.taken_local, 6, 5) IN ({marks}) AND substr(m.taken_local, 1, 4) < ?",
+                       (*days, f"{d.year:04d}"))
+    years = sorted({c.taken.year for c in cands})
+    if len(years) < 2:
+        return []
+    # Up to 5 of the best photos from each year, so a big year does not crowd out the others.
+    per_year: list[Cand] = []
+    for y in years:
+        cs = [c for c in cands if c.taken.year == y]
+        for c in cs:
+            c.score = score(c)
+        per_year += sorted(cs, key=lambda c: -c.score)[:5]
+    items = pick_best(per_year, n_min=SMALL_MIN_PHOTOS, n_max=20)
+    if not items:
+        return []
+    return [Story("on_this_day", f"years:{d.strftime('%m-%d')}",
+                  f"{d.day} {calendar.month_name[d.month]} through the years", f"{years[0]}–{years[-1]}",
+                  items, weight=1.05)]
+
+
 # -- for small and young libraries ---------------------------------------------------------
 #
 # The finders above suit a library of many years. With a few hundred photos (or none with
@@ -555,6 +610,8 @@ def build_stories(conn: sqlite3.Connection, user_id: int, d: date) -> list[str]:
     stories: list[Story] = []
     otd = stories_on_this_day(conn, user_id, d)
     stories += otd
+    stories += stories_through_the_years(conn, user_id, d)
+    stories += stories_months_ago(conn, user_id, d)
     home = compute_home(conn, user_id)
     if home:
         stories += stories_trips(conn, user_id, d, find_trips(conn, user_id, home))

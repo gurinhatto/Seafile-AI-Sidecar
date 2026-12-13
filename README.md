@@ -28,7 +28,7 @@ Phone app --HTTPS--> Seafile's Caddy (seafile-caddy)
 | `memories/indexer/` | Crawler (change detection by head commit, size and mtime), metadata and date rules, thumbnails, offline places |
 | `memories/timeline.py` | Timeline (keyset paging, bursts), On this day, years, months, days, places |
 | `memories/ai/` | MobileCLIP search and tags, SCRFD + ArcFace faces, HDBSCAN people, LAION aesthetic scores, PP-OCR text, the job queue |
-| `memories/stories/` | Story finders (On this day, trip, event, person, best of, throwback, theme), best-photo picking, ffmpeg video |
+| `memories/stories/` | Story finders (On this day by year, by month and across the years, trip, event, person, best of, throwback, theme, and fillers for small libraries), best-photo picking, ffmpeg video |
 | `memories/api/` | HTTP routes under `/memories/v1` |
 | `memories/worker.py` | Background loop: crawl, index, AI, nightly tasks, renders |
 | `memories/curator/` | Optional language-model service: its queue, guard (window, CPU, memory, heat) and tasks |
@@ -144,7 +144,7 @@ lat, lon, camera, tags` plus thumbnail links.
 | `GET /auth/me`, `GET /status` | Who am I, and indexing progress, libraries, `needs_login`, `curator` (state and queue) |
 | `POST /crawl` | Crawl my libraries now |
 | `GET /timeline?cursor=&limit=` | `{items, days, next_cursor}`: newest first, bursts stacked, keyset cursor |
-| `GET /on-this-day?date=` | `{years: {"2024": [Media]}}`: earlier years (±3 days if empty, 29 Feb on 28 Feb, small years skipped) |
+| `GET /on-this-day?date=` | `{years: {"2024": [Media]}, months: {"2026-11": [Media]}}`: earlier years (±3 days if empty, 29 Feb on 28 Feb, small years skipped) and the same day of each of the last 11 months (3 photos or more) |
 | `GET /years`, `/months?year=`, `/days?month=` | Counts and cover photos |
 | `GET /places` | Map view: `name`, `lat`, `lon`, `count`, `cover` (media object) |
 | `GET /albums`, `GET /albums/{id}/items` | Automatic albums `person:N`, `place:X`, `tag:x`, `year:N` in groups People, Places, Things, Years. A person album has `ask_name` until it has a name |
