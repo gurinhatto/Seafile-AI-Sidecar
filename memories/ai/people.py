@@ -3,7 +3,12 @@
 Rules:
 - Faces the user moved or confirmed (assign_source='manual') are never changed
   by clustering.
-- Faces the user removed (removed=1) are never assigned again.
+- Faces removed with the old "not a face" flag (removed=1) are never assigned again.
+- "Not this person" (face_rejections) is remembered per face and person: that face is
+  never assigned to that person again, but may go to someone else. Rejected faces are
+  also counter-examples: a face that looks more like the faces rejected for a person
+  than like the person is not given to them (new faces, clusters and noise alike).
+- "These are different people" (people_distinct) stops merge suggestions for the pair.
 - Re-clustering keeps person ids stable by matching new clusters to the
   people that already own most of their faces, so names survive.
 - New faces between nightly runs join the closest person when similar enough.
@@ -42,22 +47,57 @@ def person_centroids(conn: sqlite3.Connection, user_id: int) -> tuple[list[int],
     return ids, cents
 
 
+def rejected_people(conn: sqlite3.Connection, user_id: int) -> dict[int, set[int]]:
+    """face id -> the people the user said this face is not."""
+    out: dict[int, set[int]] = {}
+    for r in conn.execute("SELECT face_id, person_id FROM face_rejections WHERE user_id = ?", (user_id,)):
+        out.setdefault(r["face_id"], set()).add(r["person_id"])
+    return out
+
+
+def counter_examples(conn: sqlite3.Connection, user_id: int) -> dict[int, np.ndarray]:
+    """person id -> embeddings of the faces rejected for them."""
+    groups: dict[int, list[np.ndarray]] = {}
+    for r in conn.execute(
+        """SELECT r.person_id, f.embedding FROM face_rejections r JOIN faces f ON f.id = r.face_id
+           WHERE r.user_id = ?""", (user_id,)):
+        groups.setdefault(r["person_id"], []).append(np.frombuffer(r["embedding"], dtype=np.float32))
+    return {pid: np.stack(v) for pid, v in groups.items()}
+
+
+def looks_rejected(neg: dict[int, np.ndarray], person_id: int, emb: np.ndarray, sim: float) -> bool:
+    """True when emb is closer to a face rejected for this person than to the person."""
+    n = neg.get(person_id)
+    return n is not None and float((n @ emb).max()) >= sim
+
+
+def best_person(ids: list[int], sims: np.ndarray, emb: np.ndarray, threshold: float,
+                neg: dict[int, np.ndarray], exclude: set[int] | frozenset = frozenset()) -> int | None:
+    """The most similar person at or above the threshold that the feedback allows."""
+    for i in np.argsort(-sims):
+        if sims[i] < threshold:
+            break
+        pid = ids[int(i)]
+        if pid not in exclude and not looks_rejected(neg, pid, emb, float(sims[i])):
+            return pid
+    return None
+
+
 def assign_new_face(conn: sqlite3.Connection, user_id: int, face_id: int, emb: np.ndarray, threshold: float,
-                    cache: dict | None = None) -> int | None:
+                    cache: dict | None = None, exclude: set[int] | frozenset = frozenset()) -> int | None:
     if cache is not None and "ids" in cache:
-        ids, cents = cache["ids"], cache["cents"]
+        ids, cents, neg = cache["ids"], cache["cents"], cache["neg"]
     else:
         ids, cents = person_centroids(conn, user_id)
+        neg = counter_examples(conn, user_id)
         if cache is not None:
-            cache.update(ids=ids, cents=cents)
+            cache.update(ids=ids, cents=cents, neg=neg)
     if not ids:
         return None
-    sims = cents @ emb
-    i = int(np.argmax(sims))
-    if sims[i] >= threshold:
-        conn.execute("UPDATE faces SET person_id = ? WHERE id = ?", (ids[i], face_id))
-        return ids[i]
-    return None
+    pid = best_person(ids, cents @ emb, emb, threshold, neg, exclude)
+    if pid is not None:
+        conn.execute("UPDATE faces SET person_id = ? WHERE id = ?", (pid, face_id))
+    return pid
 
 
 def recluster(conn: sqlite3.Connection, user_id: int, threshold: float, min_cluster_size: int = 3) -> dict:
@@ -79,6 +119,9 @@ def recluster(conn: sqlite3.Connection, user_id: int, threshold: float, min_clus
                          allow_single_cluster=True).fit_predict(x)
 
     labels = split_loose_clusters(x, labels, min_cluster_size)
+    rejected = rejected_people(conn, user_id)
+    neg = counter_examples(conn, user_id)
+    prev = dict(zip(*person_centroids(conn, user_id)))  # each person before this run
 
     # Manual faces anchor their people.
     manual_ids, manual_cents = _centroids_from(conn, user_id, [f for f in faces if f["assign_source"] == "manual"])
@@ -91,38 +134,54 @@ def recluster(conn: sqlite3.Connection, user_id: int, threshold: float, min_clus
 
     new_assign: dict[int, int | None] = {f["id"]: None for f in auto}
     claimed: set[int] = set()
+    blocked: list[int] = []
     t = now()
     with transaction(conn):
-        # Biggest clusters first claim existing person ids.
+        # Biggest clusters first claim existing person ids. A person whose feedback rejects most of
+        # the cluster (a look-alike of faces the user said are not them) does not get it: the next
+        # candidate does, or a new person. Faces rejected for the chosen person are placed on their own.
         for lab, members in sorted(clusters.items(), key=lambda kv: -len(kv[1])):
+            cent = x[members].mean(axis=0)
+            cent /= max(np.linalg.norm(cent), 1e-12)
             votes = Counter(auto[i]["person_id"] for i in members if auto[i]["person_id"] is not None)
-            target = next((pid for pid, _ in votes.most_common() if pid not in claimed), None)
-            if target is None and len(manual_ids):
-                cent = x[members].mean(axis=0)
-                cent /= max(np.linalg.norm(cent), 1e-12)
+            options = [pid for pid, _ in votes.most_common() if pid not in claimed]
+            if len(manual_ids):
                 sims = manual_cents @ cent
-                j = int(np.argmax(sims))
-                if sims[j] >= threshold:
-                    target = manual_ids[j]
+                options += [manual_ids[j] for j in np.argsort(-sims)
+                            if sims[j] >= threshold and manual_ids[j] not in claimed and manual_ids[j] not in options]
+
+            def refused(pid: int) -> list[int]:
+                ref = prev.get(pid, cent)  # judge against the person as they were, not this cluster
+                return [i for i in members
+                        if pid in rejected.get(auto[i]["id"], ()) or looks_rejected(neg, pid, x[i], float(x[i] @ ref))]
+
+            target, refused_here = None, []
+            for pid in options:
+                refused_here = refused(pid)
+                if 2 * len(refused_here) <= len(members):
+                    target = pid
+                    break
             if target is None:
                 target = conn.execute(
                     "INSERT INTO people (user_id, created_at) VALUES (?, ?)", (user_id, t)
                 ).lastrowid
                 stats["new_people"] += 1
+                refused_here = []
             claimed.add(target)
+            blocked += refused_here
             for i in members:
-                new_assign[auto[i]["id"]] = target
+                if i not in refused_here:
+                    new_assign[auto[i]["id"]] = target
 
-        # Noise: join the closest person if similar enough.
-        noise = [i for i, lab in enumerate(labels) if lab < 0]
-        if noise:
+        # Noise and blocked faces: join the closest person the feedback allows, if similar enough.
+        loose = [i for i, lab in enumerate(labels) if lab < 0] + blocked
+        if loose:
             pids, cents = _centroids_from_assign(new_assign, auto, x, manual_ids, manual_cents)
             if len(pids):
-                sims = x[noise] @ cents.T
-                for k, i in enumerate(noise):
-                    j = int(np.argmax(sims[k]))
-                    if sims[k, j] >= threshold:
-                        new_assign[auto[i]["id"]] = pids[j]
+                sims = x[loose] @ cents.T
+                for k, i in enumerate(loose):
+                    fid = auto[i]["id"]
+                    new_assign[fid] = best_person(pids, sims[k], x[i], threshold, neg, rejected.get(fid, set()))
 
         conn.executemany("UPDATE faces SET person_id = ? WHERE id = ?", [(p, fid) for fid, p in new_assign.items()])
         _cleanup_people(conn, user_id)
@@ -241,6 +300,17 @@ def merge(conn: sqlite3.Connection, user_id: int, source_id: int, target_id: int
         "UPDATE faces SET person_id = ?, assign_source = 'manual' WHERE person_id = ? AND user_id = ?",
         (target_id, source_id, user_id),
     )
+    # The feedback moves with the faces: what was not the source is not the target either,
+    # unless the merge itself brought that face in (the merge is the newer answer).
+    conn.execute("UPDATE OR IGNORE face_rejections SET person_id = ? WHERE person_id = ?", (target_id, source_id))
+    conn.execute(
+        "DELETE FROM face_rejections WHERE person_id = ? AND face_id IN (SELECT id FROM faces WHERE person_id = ?)",
+        (target_id, target_id),
+    )
+    for r in conn.execute("SELECT a, b FROM people_distinct WHERE a = ? OR b = ?", (source_id, source_id)).fetchall():
+        other = r["b"] if r["a"] == source_id else r["a"]
+        if other != target_id:
+            mark_distinct(conn, user_id, other, target_id)
     src = conn.execute("SELECT name FROM people WHERE id = ? AND user_id = ?", (source_id, user_id)).fetchone()
     tgt = conn.execute("SELECT name FROM people WHERE id = ? AND user_id = ?", (target_id, user_id)).fetchone()
     if src and tgt and src["name"] and not tgt["name"]:
@@ -250,9 +320,119 @@ def merge(conn: sqlite3.Connection, user_id: int, source_id: int, target_id: int
 
 
 def remove_face(conn: sqlite3.Connection, user_id: int, person_id: int, face_id: int) -> bool:
-    cur = conn.execute(
-        "UPDATE faces SET person_id = NULL, removed = 1 WHERE id = ? AND person_id = ? AND user_id = ?",
-        (face_id, person_id, user_id),
-    )
+    """'This is not them' for one face (kept for older callers)."""
+    return face_id in reject_faces(conn, user_id, person_id, [face_id], threshold=None)
+
+
+def reject_faces(conn: sqlite3.Connection, user_id: int, person_id: int, face_ids: list[int],
+                 threshold: float | None) -> dict[int, int | None]:
+    """'Not this person': remember it, take the faces out, and (with a threshold) try each
+    one with the next most similar person right away. Returns face id -> new person or None,
+    for the faces that belong to the user."""
+    out: dict[int, int | None] = {}
+    t = now()
+    cache: dict = {}
+    for fid in dict.fromkeys(face_ids):
+        f = conn.execute("SELECT id, person_id, embedding FROM faces WHERE id = ? AND user_id = ? AND removed = 0",
+                         (fid, user_id)).fetchone()
+        if f is None:
+            continue
+        conn.execute("INSERT OR IGNORE INTO face_rejections (face_id, person_id, user_id, created_at) VALUES (?, ?, ?, ?)",
+                     (fid, person_id, user_id, t))
+        out[fid] = f["person_id"] if f["person_id"] != person_id else None
+        if f["person_id"] == person_id:
+            # Back to automatic: clustering may give it to someone else, never to this person.
+            conn.execute("UPDATE faces SET person_id = NULL, assign_source = 'auto' WHERE id = ?", (fid,))
+            if threshold is not None:
+                emb = np.frombuffer(f["embedding"], dtype=np.float32)
+                exclude = {r[0] for r in conn.execute("SELECT person_id FROM face_rejections WHERE face_id = ?", (fid,))}
+                cache.pop("neg", None)
+                cache.pop("ids", None)  # centroids and counter-examples changed with this answer
+                out[fid] = assign_new_face(conn, user_id, fid, emb, threshold, cache, exclude)
     refresh_covers(conn, user_id)
-    return cur.rowcount > 0
+    return out
+
+
+def assign_faces(conn: sqlite3.Connection, user_id: int, person_id: int, face_ids: list[int]) -> list[int]:
+    """'Yes, this is them' or 'this is actually them': the faces join the person for good."""
+    done = []
+    for fid in dict.fromkeys(face_ids):
+        cur = conn.execute(
+            "UPDATE faces SET person_id = ?, assign_source = 'manual' WHERE id = ? AND user_id = ? AND removed = 0",
+            (person_id, fid, user_id),
+        )
+        if cur.rowcount:
+            conn.execute("DELETE FROM face_rejections WHERE face_id = ? AND person_id = ?", (fid, person_id))
+            done.append(fid)
+    refresh_covers(conn, user_id)
+    return done
+
+
+def faces_in_photos(conn: sqlite3.Connection, user_id: int, person_id: int, media_ids: list[int]) -> list[int]:
+    """This person's faces in these photos (a photo can show them more than once)."""
+    if not media_ids:
+        return []
+    marks = ",".join("?" * len(media_ids))
+    return [r[0] for r in conn.execute(
+        f"SELECT id FROM faces WHERE person_id = ? AND user_id = ? AND removed = 0 AND media_id IN ({marks})",
+        (person_id, user_id, *media_ids))]
+
+
+def mark_distinct(conn: sqlite3.Connection, user_id: int, a: int, b: int) -> None:
+    a, b = min(a, b), max(a, b)
+    conn.execute("INSERT OR IGNORE INTO people_distinct (user_id, a, b, created_at) VALUES (?, ?, ?, ?)",
+                 (user_id, a, b, now()))
+
+
+# -- suggestions that ask the user -------------------------------------------------------
+
+MERGE_MIN_SIMILARITY = 0.35     # two people whose average faces are this close may be one
+CANDIDATE_MIN_SIMILARITY = 0.30  # unassigned faces this close to a person are worth asking about
+
+
+def merge_suggestions(conn: sqlite3.Connection, user_id: int, limit: int = 5) -> list[tuple[int, int, float]]:
+    """Pairs of visible people that may be the same person, most similar first.
+    Pairs the user called different are never suggested again."""
+    ids, cents = person_centroids(conn, user_id)
+    hidden = {r[0] for r in conn.execute("SELECT id FROM people WHERE user_id = ? AND hidden = 1", (user_id,))}
+    keep = [k for k, pid in enumerate(ids) if pid not in hidden]
+    if len(keep) < 2:
+        return []
+    ids = [ids[k] for k in keep]
+    cents = cents[keep]
+    distinct = {(r["a"], r["b"]) for r in conn.execute("SELECT a, b FROM people_distinct WHERE user_id = ?", (user_id,))}
+    sims = cents @ cents.T
+    pairs = []
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            a, b = min(ids[i], ids[j]), max(ids[i], ids[j])
+            if sims[i, j] >= MERGE_MIN_SIMILARITY and (a, b) not in distinct:
+                pairs.append((a, b, float(sims[i, j])))
+    pairs.sort(key=lambda p: -p[2])
+    return pairs[:limit]
+
+
+def face_candidates(conn: sqlite3.Connection, user_id: int, person_id: int, limit: int = 20) -> list[tuple[int, int, float]]:
+    """Faces nobody has that may be this person: (face id, media id, similarity), best first.
+    Faces rejected for them, or closer to their rejected faces, are left out."""
+    from ..timeline import VISIBLE
+
+    rows = conn.execute("SELECT embedding FROM faces WHERE person_id = ? AND removed = 0", (person_id,)).fetchall()
+    if not rows:
+        return []
+    cent = _vecs(rows).mean(axis=0)
+    cent /= max(np.linalg.norm(cent), 1e-12)
+    neg = counter_examples(conn, user_id)
+    out = []
+    for f in conn.execute(
+        f"""SELECT f.id, f.media_id, f.embedding FROM faces f JOIN media m ON m.id = f.media_id
+            WHERE f.user_id = ? AND f.person_id IS NULL AND f.removed = 0 AND {VISIBLE}
+              AND NOT EXISTS (SELECT 1 FROM face_rejections r WHERE r.face_id = f.id AND r.person_id = ?)""",
+        (user_id, person_id),
+    ):
+        emb = np.frombuffer(f["embedding"], dtype=np.float32)
+        sim = float(emb @ cent)
+        if sim >= CANDIDATE_MIN_SIMILARITY and not looks_rejected(neg, person_id, emb, sim):
+            out.append((f["id"], f["media_id"], sim))
+    out.sort(key=lambda c: -c[2])
+    return out[:limit]

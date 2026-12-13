@@ -321,14 +321,99 @@ def person_media(person_id: int, cursor: str | None = None, limit: int = Query(2
     }
 
 
+def _person_by_id(conn: sqlite3.Connection, person_id: int) -> dict | None:
+    row = conn.execute(
+        """SELECT p.*, COUNT(DISTINCT f.media_id) AS n FROM people p
+           LEFT JOIN faces f ON f.person_id = p.id AND f.removed = 0 WHERE p.id = ? GROUP BY p.id""",
+        (person_id,),
+    ).fetchone()
+    return _person_json(row) if row else None
+
+
 @router.delete("/people/{person_id}/faces/{face_id}")
 def remove_face(person_id: int, face_id: int, user: CurrentUser = Depends(current_user),
                 conn: sqlite3.Connection = Depends(get_db)):
-    """'This is not them': the face leaves the person and is never auto-assigned again."""
+    """'This is not them' for one face. Remembered: never given to this person again, and
+    used to judge new faces. The face may go to the next most similar person right away."""
     _own_person(conn, user.id, person_id)
     with transaction(conn):
-        if not people_mod.remove_face(conn, user.id, person_id, face_id):
-            raise HTTPException(404, "not found")
+        moved = people_mod.reject_faces(conn, user.id, person_id, [face_id], get_settings().face_assign_similarity)
+    if face_id not in moved:
+        raise HTTPException(404, "not found")
+    return {"ok": True, "moved_to": moved[face_id]}
+
+
+class FacesBody(BaseModel):
+    face_ids: list[int] = []
+    media_ids: list[int] = []  # whole photos: this person's faces in them
+
+
+@router.post("/people/{person_id}/reject")
+def reject(person_id: int, body: FacesBody, user: CurrentUser = Depends(current_user),
+           conn: sqlite3.Connection = Depends(get_db)):
+    """'Not this person' for several faces or photos at once (select mode in the person's album).
+    Returns where each face went: another person's id, or null."""
+    _own_person(conn, user.id, person_id)
+    with transaction(conn):
+        ids = body.face_ids + people_mod.faces_in_photos(conn, user.id, person_id, body.media_ids)
+        moved = people_mod.reject_faces(conn, user.id, person_id, ids, get_settings().face_assign_similarity)
+    return {"rejected": len(moved), "moved_to": {str(k): v for k, v in moved.items()},
+            "person": _person_by_id(conn, person_id)}
+
+
+@router.post("/people/{person_id}/faces")
+def add_faces(person_id: int, body: FacesBody, user: CurrentUser = Depends(current_user),
+              conn: sqlite3.Connection = Depends(get_db)):
+    """'Yes, this is them' (a suggested face) or 'this is actually them' (moved from someone else)."""
+    _own_person(conn, user.id, person_id)
+    if body.media_ids:
+        raise HTTPException(400, "give face_ids: a photo can show several people")
+    with transaction(conn):
+        done = people_mod.assign_faces(conn, user.id, person_id, body.face_ids)
+    return {"added": len(done), "person": _person_by_id(conn, person_id)}
+
+
+@router.get("/people/{person_id}/candidates")
+def candidates(person_id: int, limit: int = Query(20, ge=1, le=100), user: CurrentUser = Depends(current_user),
+               conn: sqlite3.Connection = Depends(get_db)):
+    """'Is this them?': faces nobody has yet that look like this person, best first.
+    Answer with POST /people/{id}/faces (yes) or POST /people/{id}/reject (no)."""
+    _own_person(conn, user.id, person_id)
+    faces = people_mod.face_candidates(conn, user.id, person_id, limit)
+    media = {m["id"]: m for m in tl.media_by_ids(conn, user.id, [m for _, m, _ in faces])}
+    return {"faces": [
+        {"face_id": f, "media_id": m, "similarity": round(sim, 3),
+         "face_thumb": f"/memories/v1/faces/{f}/thumb", "media": media.get(m)}
+        for f, m, sim in faces if m in media
+    ]}
+
+
+@router.get("/people/merge-suggestions")
+def merge_suggestions(limit: int = Query(5, ge=1, le=20), user: CurrentUser = Depends(current_user),
+                      conn: sqlite3.Connection = Depends(get_db)):
+    """'Are these the same person?': pairs to merge (PATCH /people/{a} {"merge_into": b})
+    or to keep apart (POST /people/{a}/distinct {"other": b})."""
+    out = []
+    for a, b, sim in people_mod.merge_suggestions(conn, user.id, limit):
+        pa, pb = _person_by_id(conn, a), _person_by_id(conn, b)
+        if pa and pb:
+            out.append({"a": pa, "b": pb, "similarity": round(sim, 3)})
+    return {"pairs": out}
+
+
+class DistinctBody(BaseModel):
+    other: int
+
+
+@router.post("/people/{person_id}/distinct")
+def distinct(person_id: int, body: DistinctBody, user: CurrentUser = Depends(current_user),
+             conn: sqlite3.Connection = Depends(get_db)):
+    """'These are different people': never suggest merging them again."""
+    _own_person(conn, user.id, person_id)
+    _own_person(conn, user.id, body.other)
+    if body.other == person_id:
+        raise HTTPException(400, "a person is not distinct from themselves")
+    people_mod.mark_distinct(conn, user.id, person_id, body.other)
     return {"ok": True}
 
 

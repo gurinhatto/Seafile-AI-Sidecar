@@ -42,7 +42,9 @@ def test_recluster_keeps_names_and_respects_fixes(conn):
     named = conn.execute("SELECT id FROM people WHERE name = 'Ana'").fetchall()
     assert [r[0] for r in named] == [pa]  # the name survives re-clustering
     assert conn.execute("SELECT COUNT(*) FROM faces WHERE person_id = ?", (pa,)).fetchone()[0] == 10
-    assert conn.execute("SELECT person_id, removed FROM faces WHERE id = ?", (fa[1],)).fetchone()[:] == (None, 1)
+    # "Not Ana" is remembered for Ana only: the face is free for someone else, never back to her.
+    assert conn.execute("SELECT person_id, removed FROM faces WHERE id = ?", (fa[1],)).fetchone()[:] == (None, 0)
+    assert conn.execute("SELECT person_id FROM face_rejections WHERE face_id = ?", (fa[1],)).fetchone()[0] == pa
 
     pb = conn.execute("SELECT person_id FROM faces WHERE id = ?", (fb[0],)).fetchone()[0]
     people.merge(conn, u, pb, pa)

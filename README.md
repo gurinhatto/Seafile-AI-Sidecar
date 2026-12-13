@@ -159,7 +159,11 @@ lat, lon, camera, tags` plus thumbnail links.
 | `GET /tags/{id}/items?cursor=&limit=` | Photos with one tag, newest first; 404 for an unknown tag |
 | `GET /people`, `PATCH /people/{id}` | List with `album_title`, `suggested_title`, `ask_name`; rename, hide, `merge_into` another person, or `skip_naming` ("not now") |
 | `GET /people/naming?limit=3` | Unnamed people worth a name, most photos first: the app's "Who is this?" prompts |
-| `GET /people/{id}/media`, `DELETE /people/{id}/faces/{face}` | A person's photos; "not this person" |
+| `GET /people/{id}/media` | A person's photos |
+| `DELETE /people/{id}/faces/{face}`, `POST /people/{id}/reject {face_ids, media_ids}` | "Not this person" for one face, or several faces or whole photos. Remembered for that person only: the face may move to the next most similar person at once (`moved_to`), and is a counter-example for new faces |
+| `POST /people/{id}/faces {face_ids}` | "Yes, this is them" or "this is actually them": the faces join the person for good |
+| `GET /people/{id}/candidates` | "Is this them?": unassigned faces that look like the person, with the feedback applied |
+| `GET /people/merge-suggestions`, `POST /people/{id}/distinct {other}` | "Are these the same person?" pairs; merge with `PATCH merge_into`, or mark them different (never asked again) |
 | `GET /faces/{id}/thumb` | Face crop |
 | `GET /stories?date=`, `GET /stories/{id}` | Stories as data: `{id, type, title, items: [{media_id, duration, caption}], cover}`. Types: on_this_day, trip, event, person, best_of, throwback, theme. Title and captions come from the curator when it has written them |
 | `POST /stories/{id}/hide` | Dismiss a story, or with `{media_id}` one photo from all stories |
