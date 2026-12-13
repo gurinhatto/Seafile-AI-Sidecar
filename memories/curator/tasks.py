@@ -70,15 +70,26 @@ def caption(conn: sqlite3.Connection, llm: LlmClient, settings: Settings, job: s
     where = f" in {_city(m['place'])}" if m["place"] else ""
     prompt = (
         f"This photo was taken {_when(m['taken_local'])}{where}.\n"
-        f"A fast classifier guessed these labels: {', '.join(clip) or 'none'}.\n"
-        "Return JSON with three keys:\n"
+        + (f"A fast classifier guessed these labels: {', '.join(clip)}.\n" if clip else "")
+        + "Return compact JSON on one line with these keys:\n"
         f'"caption": one plain sentence in {settings.llm_language}, at most 20 words, saying what is in the photo.\n'
-        f'"tags": the labels that clearly fit the photo, chosen ONLY from this list: {", ".join(vocab)}.\n'
-        '"wrong": the classifier\'s labels that are clearly wrong for this photo.'
+        f'"tags": at most {captions.MAX_TAGS} labels that clearly fit the photo, chosen ONLY from this list: '
+        f'{", ".join(vocab)}.\n'
+        + ('"wrong": only those of the classifier\'s labels above that are clearly wrong; [] if none.' if clip else "")
     )
-    ans = llm.ask_json(SYSTEM, prompt, [img], temperature=0.2, max_tokens=250)
+    # The schema keeps the answer short: labels only from the lists, and few of them. (In the
+    # first runs the model listed the whole vocabulary as "wrong" and was cut off mid-answer.)
+    props: dict = {
+        "caption": {"type": "string", "maxLength": 200},
+        "tags": {"type": "array", "items": {"type": "string", "enum": vocab}, "maxItems": captions.MAX_TAGS},
+    }
+    if clip:
+        props["wrong"] = {"type": "array", "items": {"type": "string", "enum": clip}, "maxItems": len(clip)}
+    schema = {"type": "object", "properties": props, "required": list(props)}
+    ans = llm.ask_json(SYSTEM, prompt, [img], temperature=0.2, max_tokens=400, schema=schema)
     text = _short(ans.get("caption"), captions.MAX_CAPTION)
     tags = captions.clean_labels(ans.get("tags"), set(vocab))
+    # A cut-off answer keeps its caption and closed lists; a half-written "wrong" list is not trusted.
     wrong = [t for t in captions.clean_labels(ans.get("wrong"), set(clip)) if t not in tags]
     if not text and not tags:
         raise LlmBadAnswer("empty caption and tags")

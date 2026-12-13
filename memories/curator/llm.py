@@ -44,19 +44,42 @@ def image_url(img: Image.Image, size: int) -> str:
 _THINK = re.compile(r"<think>.*?</think>", re.S)
 
 
+_STRING = r'"((?:[^"\\]|\\.)*)"'
+_PAIR = re.compile(r'"(\w+)"\s*:\s*' + _STRING)
+_ARRAY = re.compile(r'"(\w+)"\s*:\s*\[([^\]]*)\]')
+
+
+def salvage(text: str) -> dict:
+    """What can be read from an answer cut off at the token limit: every complete
+    "key": "string" and every closed "key": [...] list of strings."""
+    out: dict = {}
+    for key, raw in _PAIR.findall(text):
+        try:
+            out.setdefault(key, json.loads(f'"{raw}"'))
+        except json.JSONDecodeError:
+            continue
+    for key, body in _ARRAY.findall(text):
+        out.setdefault(key, [json.loads(f'"{v}"') for v in re.findall(_STRING, body)])
+    return out
+
+
 def parse_json(text: str) -> dict:
-    """The first JSON object in the answer; tolerates thinking blocks and code fences."""
+    """The first JSON object in the answer; tolerates thinking blocks and code fences.
+    An answer cut off mid-way keeps its complete parts (marked "_partial")."""
     text = _THINK.sub("", text or "")
     start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        raise LlmBadAnswer(f"no JSON object in: {text[:200]!r}")
-    try:
-        out = json.loads(text[start : end + 1])
-    except json.JSONDecodeError as e:
-        raise LlmBadAnswer(f"bad JSON: {e}") from None
-    if not isinstance(out, dict):
-        raise LlmBadAnswer("JSON is not an object")
-    return out
+    if start >= 0 and end > start:
+        try:
+            out = json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            out = None
+        if isinstance(out, dict):
+            return out
+    if start >= 0:
+        part = salvage(text[start:])
+        if part:
+            return part | {"_partial": True}
+    raise LlmBadAnswer(f"no JSON object in: {text[:200]!r}")
 
 
 def _full_name(name: str) -> str:
@@ -123,7 +146,9 @@ class LlmClient:
         raise LlmBadAnswer("pull ended without success")
 
     def ask_json(self, system: str, prompt: str, images: list[Image.Image] | None = None,
-                 temperature: float = 0.2, max_tokens: int = 400) -> dict:
+                 temperature: float = 0.2, max_tokens: int = 400, schema: dict | None = None) -> dict:
+        """schema (Ollama): a JSON schema the answer is forced to follow, e.g. labels from a fixed
+        list and at most N of them, so the model cannot ramble past the token limit."""
         size = self.settings.llm_image_size
         if self.ollama:
             # Ollama's own API: images as bare base64, and options such as num_thread. Without
@@ -140,7 +165,7 @@ class LlmClient:
                 "model": self.settings.llm_model,
                 "messages": [{"role": "system", "content": system}, user],
                 "stream": False,
-                "format": "json",
+                "format": schema or "json",
                 "options": options,
                 # Qwen3-VL "thinking" builds write a long reasoning first: minutes per answer on a
                 # Pi, and it can use up num_predict before the JSON. The tasks need no reasoning.

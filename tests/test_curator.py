@@ -185,7 +185,7 @@ def test_curator_end_to_end(client, seafile, conn, env, qwen):
     assert queue.stats(conn, uid) == {"caption_done": 8, "story_done": 1, "person_done": 1}
     photos = [c for c in qwen.calls if c["messages"][1].get("images")]
     assert len(photos) == 8 and all(c["options"]["num_thread"] == 6 for c in qwen.calls)
-    assert all(c["format"] == "json" and c["think"] is False for c in qwen.calls)
+    assert all(c["think"] is False for c in qwen.calls)
 
     # Tags: sunset confirmed (the model's "wrong" does not undo its own tag), beach added,
     # document rejected, unknown words ("lighthouse") left to the caption; "Sea" maps to beach.
@@ -384,3 +384,28 @@ def test_think_flag_is_dropped_when_the_server_rejects_it(env, qwen):
     cl = llm_mod.LlmClient(get_settings())
     cl.ollama = True
     assert cl.ask_json("s", "p") == {"title": "Ok"} and seen == [True, False]
+
+
+def test_a_cut_off_answer_keeps_its_complete_parts():
+    # The real answer from the Pi, cut off at the token limit.
+    text = ('{\n  "caption": "Dois indivíduos sentados na areia, olhando para o mar.",\n  "tags": [\n    "beach",\n'
+            '    "nature",\n    "family"\n  ],\n  "wrong": [\n    "screenshot",\n    "document",\n    "receipt",\n    "whi')
+    out = llm_mod.parse_json(text)
+    assert out == {"caption": "Dois indivíduos sentados na areia, olhando para o mar.",
+                   "tags": ["beach", "nature", "family"], "_partial": True}
+    with pytest.raises(llm_mod.LlmBadAnswer):
+        llm_mod.parse_json('{"capt')
+
+
+def test_caption_request_constrains_the_answer(client, seafile, conn, env, qwen):
+    _library(client, seafile, conn, env)
+    cur = Curator()
+    cur.conn = conn
+    cur.step(llm_mod.LlmClient(cur.settings))
+    photo = next(c for c in qwen.calls if c["messages"][1].get("images"))
+    fmt = photo["format"]
+    assert fmt["properties"]["wrong"]["items"]["enum"] == ["document", "sunset"]  # only the classifier's guesses
+    assert fmt["properties"]["tags"]["maxItems"] == 6 and "wedding" in fmt["properties"]["tags"]["items"]["enum"]
+    assert photo["options"]["num_predict"] == 400
+    # Text-only tasks keep plain JSON mode.
+    assert all(c["format"] == "json" for c in qwen.calls if not c["messages"][1].get("images"))
