@@ -374,8 +374,8 @@ def stories_person(conn: sqlite3.Connection, user_id: int, d: date) -> list[Stor
     people = conn.execute(
         """SELECT p.id, p.name, COUNT(DISTINCT f.media_id) AS n FROM people p JOIN faces f ON f.person_id = p.id
            WHERE p.user_id = ? AND p.name IS NOT NULL AND p.hidden = 0 AND f.removed = 0
-           GROUP BY p.id HAVING n >= 10 ORDER BY p.id""",
-        (user_id,),
+           GROUP BY p.id HAVING n >= ? ORDER BY p.id""",
+        (user_id, PERSON_MIN_PHOTOS),
     ).fetchall()
     p = _rotate(list(people), d, "person")
     if p is None:
@@ -386,7 +386,7 @@ def stories_person(conn: sqlite3.Connection, user_id: int, d: date) -> list[Stor
         title, key = f"{p['name']} through the years", f"{p['id']}:years:{d.isoformat()[:7]}"
     else:
         title, key = f"{p['name']}, {next(iter(years), d.year)}", f"{p['id']}:{d.isoformat()[:7]}"
-    items = pick_best(cands)
+    items = pick_best(cands, n_min=SMALL_MIN_PHOTOS)
     return [Story("person", key, title, None, items, weight=0.9)] if items else []
 
 
@@ -456,6 +456,92 @@ def stories_theme(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story
                   f"{t['first']}–{t['last']}", items, 0.75, extra={"label": t["label"]})]
 
 
+# -- for small and young libraries ---------------------------------------------------------
+#
+# The finders above suit a library of many years. With a few hundred photos (or none with
+# GPS) most days have no story at all, so these fill in: "This week, a year ago" whenever
+# there is no exact "On this day", and the others only until the day has MIN_STORIES.
+# They reuse existing types (on_this_day, throwback, best_of, event) so the apps need no change.
+
+PERSON_MIN_PHOTOS = 6
+SMALL_MIN_PHOTOS = 5
+MIN_STORIES = 3
+WEEK_DAYS = 3                # "this week" = the date plus or minus 3 days
+REDISCOVER_AFTER_DAYS = 60
+
+
+def _ago(n: int, unit: str) -> str:
+    return f"1 {unit} ago" if n == 1 else f"{n} {unit}s ago"
+
+
+def stories_this_week(conn: sqlite3.Connection, user_id: int, d: date, skip_years: set[int]) -> list[Story]:
+    """The days around this date in earlier years, for years without an exact "On this day"."""
+    days = [(d + timedelta(days=k)).strftime("%m-%d") for k in range(-WEEK_DAYS, WEEK_DAYS + 1)]
+    marks = ",".join("?" * len(days))
+    cands = candidates(conn, user_id, f"substr(m.taken_local, 6, 5) IN ({marks}) AND substr(m.taken_local, 1, 4) < ?",
+                       (*days, f"{d.year:04d}"))
+    by_year: dict[int, list[Cand]] = {}
+    for c in cands:
+        if c.taken.year not in skip_years:
+            by_year.setdefault(c.taken.year, []).append(c)
+    out = []
+    for year, cs in sorted(by_year.items(), key=lambda kv: -len(kv[1]))[:2]:
+        items = pick_best(cs, n_min=SMALL_MIN_PHOTOS, n_max=20)
+        if items:
+            n = d.year - year
+            week = date(year, d.month, min(d.day, 28)).isocalendar()[1]
+            out.append(Story("on_this_day", f"week:{year}-W{week:02d}", f"This week, {_ago(n, 'year')}",
+                             f"{calendar.month_name[d.month]} {year}", items, weight=0.95))
+    return out
+
+
+def stories_month_ago(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    """This month in an earlier year (the most recent one with enough photos)."""
+    for year in range(d.year - 1, d.year - 30, -1):
+        items = pick_best(candidates(conn, user_id, "substr(m.taken_local, 1, 7) = ?", (f"{year:04d}-{d.month:02d}",)),
+                          n_min=SMALL_MIN_PHOTOS + 3)
+        if items:
+            return [Story("throwback", f"month:{year}-{d.month:02d}", f"{calendar.month_name[d.month]} {year}",
+                          _ago(d.year - year, "year"), items, weight=0.85)]
+    return []
+
+
+def stories_recent_highlights(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    """The best of the last 30 days (one story a week: the key is the ISO week). Today and
+    yesterday have their own stories, so it starts the day before yesterday, and it needs
+    photos from at least two days (one day alone is a day story, not highlights)."""
+    lo, hi = _day_range(d - timedelta(days=30), d - timedelta(days=2))
+    items = pick_best(candidates(conn, user_id, "m.taken_local BETWEEN ? AND ?", (lo, hi)), n_min=SMALL_MIN_PHOTOS + 3)
+    if not items or len({c.taken.date() for c in items}) < 2:
+        return []
+    y, w, _ = d.isocalendar()
+    return [Story("best_of", f"recent:{y}-W{w:02d}", "Recent highlights", "The last 30 days", items, weight=0.8)]
+
+
+def stories_rediscover(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    """A good older day picked for today: any day over 60 days ago with a few photos."""
+    cutoff = (d - timedelta(days=REDISCOVER_AFTER_DAYS)).isoformat()
+    days = [r[0] for r in conn.execute(
+        f"""SELECT substr(m.taken_local, 1, 10) AS day FROM media m
+            WHERE m.user_id = ? AND {VISIBLE} AND m.is_screenshot = 0 AND m.taken_local < ?
+            GROUP BY day HAVING COUNT(*) >= ? ORDER BY day""",
+        (user_id, cutoff, SMALL_MIN_PHOTOS),
+    )]
+    day = _rotate(days, d, "rediscover")
+    if day is None:
+        return []
+    lo, hi = _day_range(date.fromisoformat(day), date.fromisoformat(day))
+    cands = candidates(conn, user_id, "m.taken_local BETWEEN ? AND ?", (lo, hi))
+    items = pick_best(cands, n_min=SMALL_MIN_PHOTOS - 1)
+    if not items:
+        return []
+    when = date.fromisoformat(day)
+    place = Counter(c.place for c in cands if c.place).most_common(1)
+    sub = _city(place[0][0]) if place else "Rediscover this day"
+    return [Story("event", f"rediscover:{day}", f"{calendar.day_name[when.weekday()]}, {when.day} "
+                  f"{calendar.month_name[when.month]} {when.year}", sub, items, weight=0.7)]
+
+
 # -- build and store -------------------------------------------------------------------
 
 
@@ -478,6 +564,14 @@ def build_stories(conn: sqlite3.Connection, user_id: int, d: date) -> list[str]:
     stories += stories_best_of(conn, user_id, d)
     stories += stories_throwback(conn, user_id, d)
     stories += stories_theme(conn, user_id, d)
+    if not otd:
+        stories += stories_this_week(conn, user_id, d, set())
+    # Small libraries: fill the day up to MIN_STORIES, skipping anything already shown today.
+    for finder in (stories_month_ago, stories_recent_highlights, stories_rediscover):
+        if len(stories) >= MIN_STORIES:
+            break
+        have = {s.id_for(user_id) for s in stories}
+        stories += [s for s in finder(conn, user_id, d) if s.id_for(user_id) not in have]
 
     ids = []
     t = now()

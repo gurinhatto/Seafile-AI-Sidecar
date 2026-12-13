@@ -117,3 +117,47 @@ def test_new_photos_rebuild_the_days_stories(client, seafile, conn):
     stories = client.get("/memories/v1/stories?date=2026-12-11", headers=h).json()["stories"]
     assert [s["title"] for s in stories] == ["Yesterday"]
     assert not builder.needs_rebuild(conn, uid, date(2026, 12, 11), now() + 1)
+
+
+def test_small_young_library_still_gets_stories(conn):
+    """Like a real first library: 2025 and 2026 only, no GPS, nothing on the exact date a year ago."""
+    from datetime import date as _date
+
+    u = add_user(conn, "small@x")
+    n = iter(range(1, 10_000))
+
+    def photo(ts):
+        return add_media(conn, u, ts, phash=next(n) * 1_000_003, sharpness=150.0)
+
+    for day in (11, 15):  # around 13 December 2025, but not on it
+        for h in range(4):
+            photo(f"2025-12-{day}T1{h}:00:00")
+    for day in range(1, 9):  # more of December 2025
+        photo(f"2025-12-0{day}T12:00:00")
+    for day in (20, 24, 28):  # November 2026: a few days of recent photos
+        for h in range(3):
+            photo(f"2026-11-{day}T1{h}:00:00")
+    for h in range(6):  # an older day worth rediscovering
+        photo(f"2026-03-07T1{h}:00:00")
+    # A named person with 6 photos (the old rule needed 10).
+    pid = conn.execute("INSERT INTO people (user_id, name, created_at) VALUES (?, 'Rosa', 0)", (u,)).lastrowid
+    for h in range(6):
+        mid = photo(f"2026-02-1{h}T10:00:00")
+        conn.execute("""INSERT INTO faces (media_id, user_id, x, y, w, h, embedding, model_version, person_id)
+                        VALUES (?, ?, 0.1, 0.1, 0.2, 0.2, x'00', 'v', ?)""", (mid, u, pid))
+
+    d = _date(2026, 12, 13)
+    builder.build_stories(conn, u, d)
+    rows = conn.execute("SELECT type, title, subtitle FROM stories WHERE for_date = ?", (d.isoformat(),)).fetchall()
+    titles = {r["title"]: r for r in rows}
+    assert "This week, 1 year ago" in titles and titles["This week, 1 year ago"]["type"] == "on_this_day"
+    assert "Rosa, 2026" in titles
+    assert len(rows) >= 3  # filled up to MIN_STORIES
+    # Only story types the apps already know.
+    assert {r["type"] for r in rows} <= {"on_this_day", "trip", "event", "person", "best_of", "throwback", "theme"}
+
+    # The fillers on their own: December a year ago, recent highlights, an older day.
+    assert [s.title for s in builder.stories_month_ago(conn, u, d)] == ["December 2025"]
+    hl = builder.stories_recent_highlights(conn, u, d)
+    assert [s.title for s in hl] == ["Recent highlights"] and len({c.taken.date() for c in hl[0].items}) == 3
+    assert builder.stories_rediscover(conn, u, d)[0].subtitle == "Rediscover this day"
