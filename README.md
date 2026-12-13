@@ -152,6 +152,9 @@ lat, lon, camera, tags` plus thumbnail links.
 | `GET /media/{id}/thumb?size=256\|1024` | WebP thumbnail (served from disk by Caddy) |
 | `GET /media/{id}/original` | 302 to Seafile's download link |
 | `GET /search?q=&year=&place=&person=&kind=&tag=` | A tag (a chip) returns exactly that tag's photos; places, years and months match directly; anything else is searched by meaning (by words without models) |
+| `GET /cleanup?favourites=` | Clean up groups: `duplicates` (with `duplicate_of`), `blurry`, `low_quality` (bottom 5% aesthetic, never favourites), `screenshots`; each with `count`, `bytes`, up to 4 `preview` media. Empty groups are left out; nothing is deleted by the server |
+| `GET /cleanup/{group}?cursor=&limit=200` | One group's photos, best candidates first; 404 for an unknown group |
+| `GET /best?year=&limit=120` | `{years, year, items}`: a year's best photos ranked like the "Best of" story, at most 4 a day, no screenshots, documents, duplicates or blurry photos |
 | `GET /suggestions?view=&favourites=` | "Picked for you" cards for the 12 app views; `[]` hides the row |
 | `GET /files/recent`, `/files/counts` | Files area: recently changed files; `{video, document, other}` |
 | `GET /files?type=&sub=&cursor=`, `/files/search?q=` | Files of one type, paged; search by name and folder, then by text inside documents (PDF, docx, xlsx, pptx, OpenDocument, txt, md, csv, rtf), with a `snippet` |
