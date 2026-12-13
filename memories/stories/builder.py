@@ -561,16 +561,92 @@ def stories_month_ago(conn: sqlite3.Connection, user_id: int, d: date) -> list[S
     return []
 
 
-def stories_recent_highlights(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
-    """The best of the last 30 days (one story a week: the key is the ISO week). Today and
-    yesterday have their own stories, so it starts the day before yesterday, and it needs
-    photos from at least two days (one day alone is a day story, not highlights)."""
-    lo, hi = _day_range(d - timedelta(days=30), d - timedelta(days=2))
-    items = pick_best(candidates(conn, user_id, "m.taken_local BETWEEN ? AND ?", (lo, hi)), n_min=SMALL_MIN_PHOTOS + 3)
-    if not items or len({c.taken.date() for c in items}) < 2:
+def stories_week_highlights(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    """The best of the last 7 days (not today: it has its own story), from at least three days
+    so it is more than Yesterday again."""
+    first, last = d - timedelta(days=7), d - timedelta(days=1)
+    lo, hi = _day_range(first, last)
+    items = pick_best(candidates(conn, user_id, "m.taken_local BETWEEN ? AND ?", (lo, hi)), n_min=SMALL_MIN_PHOTOS + 1)
+    if not items or len({c.taken.date() for c in items}) < 3:
         return []
     y, w, _ = d.isocalendar()
-    return [Story("best_of", f"recent:{y}-W{w:02d}", "Recent highlights", "The last 30 days", items, weight=0.8)]
+    sub = f"{first.day} {calendar.month_abbr[first.month]} – {last.day} {calendar.month_abbr[last.month]}"
+    return [Story("best_of", f"week-highlights:{y}-W{w:02d}", "Your week's highlights", sub, items, weight=0.85)]
+
+
+def stories_month_highlights(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    """The best of this month so far (to yesterday), from at least three days and reaching back
+    past the last week (otherwise it is the week's highlights again). On the 1st, "Best of"
+    covers the month that just ended instead."""
+    if d.day == 1:
+        return []
+    lo, hi = _day_range(d.replace(day=1), d - timedelta(days=1))
+    items = pick_best(candidates(conn, user_id, "m.taken_local BETWEEN ? AND ?", (lo, hi)), n_min=SMALL_MIN_PHOTOS + 3)
+    days = {c.taken.date() for c in items} if items else set()
+    if len(days) < 3 or min(days) >= d - timedelta(days=7):
+        return []
+    return [Story("best_of", f"month-highlights:{d.isoformat()[:7]}", f"Highlights of {calendar.month_name[d.month]}",
+                  "This month so far", items, weight=0.8)]
+
+
+# -- shuffle ---------------------------------------------------------------------------------
+
+SHUFFLE_SCOPES = ("month", "year", "all")
+SHUFFLE_SIZE = 15
+SHUFFLE_MIN_SHARPNESS = 40.0
+SHUFFLE_MIN_POOL = 20  # fewer photos than this and a shuffle is just "all of them" again
+
+
+def shuffle_pool(conn: sqlite3.Connection, user_id: int, scope: str, d: date,
+                 month: str | None = None, year: int | None = None) -> list[Cand]:
+    """Photos worth shuffling: the story filters (no screenshots, documents, receipts, duplicates
+    or photos hidden from stories) and not blurry. month: YYYY-MM, year: YYYY (default: d's)."""
+    if scope == "month":
+        where, params = "substr(m.taken_local, 1, 7) = ?", (month or d.isoformat()[:7],)
+    elif scope == "year":
+        where, params = "substr(m.taken_local, 1, 4) = ?", (f"{year or d.year:04d}",)
+    elif scope == "all":
+        where, params = "1", ()
+    else:
+        raise ValueError(scope)
+    return [c for c in candidates(conn, user_id, f"m.kind = 'photo' AND {where}", params)
+            if c.sharpness >= SHUFFLE_MIN_SHARPNESS]
+
+
+def shuffle(pool: list[Cand], rng, n: int) -> list[Cand]:
+    """A random mix of n photos without near-identical shots, in random order."""
+    pool = list(pool)
+    rng.shuffle(pool)
+    out: list[Cand] = []
+    for c in pool:
+        if len(out) >= n:
+            break
+        if not any(_near_dup(c, k) for k in out):
+            c.score = score(c)
+            out.append(c)
+    return out
+
+
+def stories_shuffle(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
+    """One shuffle a day, taking turns: this month, this year, all your photos. The mix is
+    fixed for the day (seeded by the date) and new the next day. A scope with too few photos
+    passes to the next one."""
+    import random
+
+    start = d.toordinal() % len(SHUFFLE_SCOPES)
+    for k in range(len(SHUFFLE_SCOPES)):
+        scope = SHUFFLE_SCOPES[(start + k) % len(SHUFFLE_SCOPES)]
+        pool = shuffle_pool(conn, user_id, scope, d)
+        if len(pool) < SHUFFLE_MIN_POOL:
+            continue
+        items = shuffle(pool, random.Random(f"{user_id}:{d}:{scope}"), SHUFFLE_SIZE)
+        if len(items) < SMALL_MIN_PHOTOS + 3:
+            continue
+        title = {"month": f"{calendar.month_name[d.month]}, shuffled", "year": f"{d.year}, shuffled",
+                 "all": "A shuffle through your photos"}[scope]
+        return [Story("throwback" if scope == "all" else "best_of", f"shuffle:{scope}:{d.isoformat()}", title,
+                      "A random mix", items, weight=0.6)]
+    return []
 
 
 def stories_rediscover(conn: sqlite3.Connection, user_id: int, d: date) -> list[Story]:
@@ -623,8 +699,11 @@ def build_stories(conn: sqlite3.Connection, user_id: int, d: date) -> list[str]:
     stories += stories_theme(conn, user_id, d)
     if not otd:
         stories += stories_this_week(conn, user_id, d, set())
+    stories += stories_week_highlights(conn, user_id, d)
+    stories += stories_month_highlights(conn, user_id, d)
+    stories += stories_shuffle(conn, user_id, d)
     # Small libraries: fill the day up to MIN_STORIES, skipping anything already shown today.
-    for finder in (stories_month_ago, stories_recent_highlights, stories_rediscover):
+    for finder in (stories_month_ago, stories_rediscover):
         if len(stories) >= MIN_STORIES:
             break
         have = {s.id_for(user_id) for s in stories}

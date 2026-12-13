@@ -5,13 +5,15 @@ from __future__ import annotations
 import sqlite3
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from ..auth import CurrentUser, current_user, get_db
 from ..db import kv_get, kv_set, now, transaction
+from ..stories import builder
 from ..stories.builder import build_stories, needs_rebuild, story_json
+from ..timeline import media_by_ids
 
 router = APIRouter(tags=["stories"])
 
@@ -105,3 +107,22 @@ def video(story_id: str, user: CurrentUser = Depends(current_user), conn: sqlite
     if r["status"] != "done" or not r["path"]:
         raise HTTPException(409 if r["status"] == "error" else 202, r["error"] or r["status"])
     return FileResponse(r["path"], media_type="video/mp4", headers={"Cache-Control": "private, max-age=86400"})
+
+
+@router.get("/shuffle")
+def shuffle(scope: str = Query("all", pattern="^(month|year|all)$"),
+            month: str | None = Query(None, pattern=r"^\d{4}-\d{2}$", description="YYYY-MM, default this month"),
+            year: int | None = Query(None, ge=1800, le=2200, description="default this year"),
+            limit: int = Query(30, ge=1, le=200),
+            seed: str | None = Query(None, description="same seed, same mix; default a new mix each call"),
+            user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """A random mix of good photos from a month, a year or all time, without near-identical
+    shots (no screenshots, documents or blurry photos)."""
+    import random
+    import secrets
+
+    seed = seed or secrets.token_hex(4)
+    pool = builder.shuffle_pool(conn, user.id, scope, date.today(), month=month, year=year)
+    picked = builder.shuffle(pool, random.Random(f"{user.id}:{scope}:{month}:{year}:{seed}"), limit)
+    return {"scope": scope, "seed": seed, "total": len(pool),
+            "items": media_by_ids(conn, user.id, [c.id for c in picked])}

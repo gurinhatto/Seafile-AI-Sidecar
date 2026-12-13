@@ -156,10 +156,8 @@ def test_small_young_library_still_gets_stories(conn):
     # Only story types the apps already know.
     assert {r["type"] for r in rows} <= {"on_this_day", "trip", "event", "person", "best_of", "throwback", "theme"}
 
-    # The fillers on their own: December a year ago, recent highlights, an older day.
+    # The fillers on their own: December a year ago, an older day.
     assert [s.title for s in builder.stories_month_ago(conn, u, d)] == ["December 2025"]
-    hl = builder.stories_recent_highlights(conn, u, d)
-    assert [s.title for s in hl] == ["Recent highlights"] and len({c.taken.date() for c in hl[0].items}) == 3
     assert builder.stories_rediscover(conn, u, d)[0].subtitle == "Rediscover this day"
 
 
@@ -199,3 +197,93 @@ def test_on_this_day_over_months_and_years(conn):
     # The 31st: months without that day are skipped, not moved.
     assert timeline.months_back(_date(2026, 12, 31), 1) is None and timeline.months_back(_date(2026, 3, 31), 1) is None
     assert timeline.months_back(_date(2026, 1, 15), 2) == _date(2025, 11, 15)
+
+
+def test_week_and_month_highlights(conn):
+    from datetime import date as _date
+
+    u = add_user(conn, "hl@x")
+    n = iter(range(1, 10_000))
+
+    def day(ts_day, count):
+        for h in range(count):
+            add_media(conn, u, f"{ts_day}T1{h}:00:00", phash=next(n) * 1_000_003, sharpness=150.0)
+
+    d = _date(2026, 12, 13)
+    day("2026-12-13", 3)  # today: not part of either
+    day("2026-12-08", 4)
+    day("2026-12-11", 4)
+    day("2026-12-12", 3)
+    day("2026-12-02", 3)
+    day("2026-11-30", 5)  # last month: not in December's highlights
+
+    week = builder.stories_week_highlights(conn, u, d)
+    assert [s.title for s in week] == ["Your week's highlights"] and week[0].type == "best_of"
+    assert {c.taken.date().isoformat() for c in week[0].items} == {"2026-12-08", "2026-12-11", "2026-12-12"}
+    assert week[0].subtitle == "6 Dec – 12 Dec"
+
+    month = builder.stories_month_highlights(conn, u, d)
+    assert [s.title for s in month] == ["Highlights of December"]
+    assert {c.taken.date().isoformat() for c in month[0].items} == {"2026-12-02", "2026-12-08", "2026-12-11", "2026-12-12"}
+
+    # A single day is not a week; the 1st has no month so far; a month that is only this week
+    # repeats the week's highlights.
+    assert builder.stories_week_highlights(conn, u, _date(2026, 12, 10)) == []
+    assert builder.stories_month_highlights(conn, u, _date(2026, 12, 1)) == []
+    conn.execute("DELETE FROM media WHERE user_id = ? AND taken_local < '2026-12-06'", (u,))
+    assert builder.stories_month_highlights(conn, u, d) == []
+
+
+def test_shuffle_is_random_but_fixed_for_the_day(conn):
+    from datetime import date as _date
+
+    u = add_user(conn, "shuffle@x")
+    ids = []
+    for i in range(60):
+        y, m = (2025, 3) if i < 10 else (2026, 12 if i < 35 else 6)
+        ids.append(add_media(conn, u, f"{y}-{m:02d}-{1 + i % 28:02d}T12:00:00",
+                             phash=(i + 1) * 1_000_003, sharpness=150.0))
+    add_media(conn, u, "2026-12-05T12:00:00", sharpness=5.0)  # blurry: never shuffled
+
+    d = _date(2026, 12, 13)
+    month = builder.shuffle_pool(conn, u, "month", d)
+    year = builder.shuffle_pool(conn, u, "year", d)
+    everything = builder.shuffle_pool(conn, u, "all", d)
+    assert len(month) == 25 and len(year) == 50 and len(everything) == 60
+
+    a = builder.stories_shuffle(conn, u, d)
+    b = builder.stories_shuffle(conn, u, d)
+    assert len(a) == 1 and [c.id for c in a[0].items] == [c.id for c in b[0].items]  # same all day
+    taken = [c.taken for c in a[0].items]
+    assert taken != sorted(taken)  # not in time order
+    assert a[0].title in {"December, shuffled", "2026, shuffled", "A shuffle through your photos"}
+
+    # Over three days each scope gets its turn, each with its own mix.
+    days = [d + timedelta(days=k) for k in range(3)]
+    stories = [builder.stories_shuffle(conn, u, x)[0] for x in days]
+    assert {s.key.split(":")[1] for s in stories} == {"month", "year", "all"}
+    assert all(s.type in {"best_of", "throwback"} for s in stories)
+
+    # A small library has no shuffle: it would only be all its photos again.
+    small = add_user(conn, "small-shuffle@x")
+    for i in range(12):
+        add_media(conn, small, f"2026-12-{1 + i:02d}T12:00:00", phash=(i + 1) * 999_983, sharpness=150.0)
+    assert builder.stories_shuffle(conn, small, d) == []
+
+
+def test_shuffle_api(client, seafile, conn):
+    token = seafile.add_user("sh", "pw", "sh@example.com")
+    h = {"Authorization": f"Token {token}"}
+    uid = client.get("/memories/v1/auth/me", headers=h).json()["id"]
+    for i in range(30):
+        add_media(conn, uid, f"{2024 + i % 2}-05-{1 + i % 28:02d}T12:00:00", phash=(i + 1) * 1_000_003, sharpness=150.0)
+
+    r = client.get("/memories/v1/shuffle?scope=year&year=2024&limit=10&seed=abc", headers=h).json()
+    assert r["total"] == 15 and len(r["items"]) == 10 and r["seed"] == "abc"
+    assert all(m["taken_local"].startswith("2024") for m in r["items"])
+    again = client.get("/memories/v1/shuffle?scope=year&year=2024&limit=10&seed=abc", headers=h).json()
+    assert [m["id"] for m in again["items"]] == [m["id"] for m in r["items"]]
+
+    m = client.get("/memories/v1/shuffle?scope=month&month=2025-05", headers=h).json()
+    assert m["total"] == 15 and m["seed"]
+    assert client.get("/memories/v1/shuffle?scope=decade", headers=h).status_code == 422

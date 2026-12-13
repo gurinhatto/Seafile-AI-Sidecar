@@ -28,7 +28,7 @@ Phone app --HTTPS--> Seafile's Caddy (seafile-caddy)
 | `memories/indexer/` | Crawler (change detection by head commit, size and mtime), metadata and date rules, thumbnails, offline places |
 | `memories/timeline.py` | Timeline (keyset paging, bursts), On this day, years, months, days, places |
 | `memories/ai/` | MobileCLIP search and tags, SCRFD + ArcFace faces, HDBSCAN people, LAION aesthetic scores, PP-OCR text, the job queue |
-| `memories/stories/` | Story finders (On this day by year, by month and across the years, trip, event, person, best of, throwback, theme, and fillers for small libraries), best-photo picking, ffmpeg video |
+| `memories/stories/` | Story finders (On this day by year, by month and across the years, trip, event, person, best of, week and month highlights, a daily shuffle, throwback, theme, and fillers for small libraries), best-photo picking, ffmpeg video |
 | `memories/api/` | HTTP routes under `/memories/v1` |
 | `memories/worker.py` | Background loop: crawl, index, AI, nightly tasks, renders |
 | `memories/curator/` | Optional language-model service: its queue, guard (window, CPU, memory, heat) and tasks |
@@ -89,6 +89,10 @@ Important settings in `.env`:
 - Stories: a day with 5 or more photos gets a "Today" or "Yesterday" story unless an
   event or trip already covers it. New photos for a day's stories rebuild them on the next
   request instead of waiting for the 6-hour refresh.
+- Highlights: "Your week's highlights" (the last 7 days, from 3 or more days) and
+  "Highlights of December" (this month so far, when it reaches back past the last week).
+- Shuffle: one shuffle story a day, taking turns between this month, this year and all your
+  photos (20 or more good photos needed). The mix stays the same all day and changes the next.
 
 ### Optional: the curator (Qwen-VL)
 
@@ -169,6 +173,7 @@ lat, lon, camera, tags` plus thumbnail links.
 | `GET /people/merge-suggestions`, `POST /people/{id}/distinct {other}` | "Are these the same person?" pairs; merge with `PATCH merge_into`, or mark them different (never asked again) |
 | `GET /faces/{id}/thumb` | Face crop |
 | `GET /stories?date=`, `GET /stories/{id}` | Stories as data: `{id, type, title, items: [{media_id, duration, caption}], cover}`. Types: on_this_day, trip, event, person, best_of, throwback, theme. Title and captions come from the curator when it has written them |
+| `GET /shuffle?scope=month\|year\|all&month=YYYY-MM&year=&limit=30&seed=` | `{scope, seed, total, items}`: a random mix of good photos (no screenshots, documents, blurry photos or near-identical shots). The same seed gives the same mix; without one each call is new |
 | `POST /stories/{id}/hide` | Dismiss a story, or with `{media_id}` one photo from all stories |
 | `POST /stories/{id}/render`, `GET /stories/{id}/video` | Optional 1080x1920 H.264 video |
 | `GET /health` (no auth) | Database, Seafile, worker, queue, disk, CPU temperature |
