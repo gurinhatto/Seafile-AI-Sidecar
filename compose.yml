@@ -86,6 +86,7 @@ services:
     # free for Seafile and MariaDB. Keep LLM_THREADS (curator, below) equal to the number of
     # cores here: Ollama on its own starts one thread per core of the whole board.
     cpuset: "2-7"
+    cpu_shares: 256                  # lower priority: on a shared core Seafile gets 4x the CPU (default 1024)
     mem_limit: 6g
     oom_score_adj: 800               # if memory runs out, the kernel kills this, not MariaDB
     logging: *logging

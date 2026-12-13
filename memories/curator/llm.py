@@ -91,6 +91,7 @@ def _full_name(name: str) -> str:
 class LlmClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.threads: int | None = None  # overrides LLM_THREADS (the curator's idle-time mode)
         self.http = httpx.Client(base_url=settings.llm_url, timeout=settings.llm_timeout, transport=_transport)
         # Set by model_installed(): on Ollama the curator uses its own /api/chat, which takes
         # options the OpenAI-style endpoint ignores (the thread count above all).
@@ -158,8 +159,9 @@ class LlmClient:
             if images:
                 user["images"] = [image_url(im, size).split(",", 1)[1] for im in images]
             options: dict = {"temperature": temperature, "num_predict": max_tokens}
-            if self.settings.llm_threads > 0:
-                options["num_thread"] = self.settings.llm_threads
+            threads = self.settings.llm_threads if self.threads is None else self.threads
+            if threads > 0:
+                options["num_thread"] = threads
             path = "/api/chat"
             body = {
                 "model": self.settings.llm_model,

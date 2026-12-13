@@ -1,7 +1,12 @@
-"""The curator service: small batches, at night, only while the board has room.
+"""The curator service: small batches, at night, and by day only while the Pi is idle.
 
 Loop:
-1. Outside LLM_WINDOW: sleep until it opens.
+1. Outside LLM_WINDOW, with LLM_IDLE on (the default), it works at a lower priority than at
+   night: only once the board has stayed under LLM_IDLE_MAX_CPU (25%) for LLM_IDLE_AFTER
+   (10 minutes), LLM_IDLE_BATCH_SIZE jobs (1) at a time, LLM_IDLE_BATCH_PAUSE (3 minutes)
+   apart, optionally with fewer threads (LLM_IDLE_THREADS). Any activity above that limit
+   stops it after the current job and the 10 minutes start again. With LLM_IDLE off it
+   sleeps until the window opens.
 2. Busy board (CPU >= LLM_MAX_CPU, memory below LLM_MIN_FREE_MB, or the chip at
    LLM_MAX_TEMP_C): hibernate for LLM_HIBERNATE_SECONDS, then look again.
 3. Otherwise plan the queue (hourly), run one batch of LLM_BATCH_SIZE jobs,
@@ -35,6 +40,14 @@ log = logging.getLogger("memories.curator")
 
 PLAN_EVERY = 3600
 IDLE_SLEEP = 300
+IDLE_CHECK = 60  # outside the window: how often to look whether the Pi is idle
+
+
+class Mode:
+    """How hard the curator works: at night (the window) or by day while the Pi is idle."""
+
+    def __init__(self, name: str, max_cpu: float, batch_size: int, pause: int, threads: int | None) -> None:
+        self.name, self.max_cpu, self.batch_size, self.pause, self.threads = name, max_cpu, batch_size, pause, threads
 
 
 class Curator:
@@ -47,6 +60,9 @@ class Curator:
         self._state = ""
         self.done_since_start = 0
         self.model_ready = False
+        self.idle_since: float | None = None  # clock() when the board was first seen idle
+        self.clock = time.monotonic
+        self.mode: Mode | None = None
 
     # -- state -------------------------------------------------------------------------
 
@@ -54,6 +70,7 @@ class Curator:
         kv_set(self.conn, "curator_state", json.dumps({
             "state": state, "reason": reason, "at": now(), "model": self.settings.llm_model,
             "window": self.settings.llm_window, "done": self.done_since_start,
+            "mode": self.mode.name if self.mode else None,
         }))
         if state != self._state:
             log.info("curator %s%s", state, f": {reason}" if reason else "")
@@ -139,6 +156,21 @@ class Curator:
 
     # -- one pass of the loop -----------------------------------------------------------
 
+    def night_mode(self) -> Mode:
+        s = self.settings
+        return Mode("night", s.llm_max_cpu, s.llm_batch_size, s.llm_batch_pause, None)
+
+    def idle_mode(self) -> Mode:
+        s = self.settings
+        return Mode("idle", s.llm_idle_max_cpu, max(1, s.llm_idle_batch_size), s.llm_idle_batch_pause,
+                    s.llm_idle_threads or None)
+
+    def busy(self, mode: Mode) -> str | None:
+        s = self.settings
+        if mode.name == "night":
+            return guard.busy_reason(s)
+        return guard.busy_reason(s, max_cpu=mode.max_cpu)
+
     def step(self, llm: LlmClient, at: datetime | None = None) -> float:
         """Do what is due now. Returns how long to sleep before the next step."""
         s = self.settings
@@ -147,35 +179,60 @@ class Curator:
             wait = self.ensure_model(llm)
             if wait is not None:
                 return wait
-        if not guard.in_window(self.window, at):
-            self.set_state("sleeping", f"outside {s.llm_window}")
-            return min(guard.seconds_until_window(self.window, at), 600.0)
-        reason = guard.busy_reason(s)
-        if reason:
-            self.set_state("hibernating", reason)
-            return float(s.llm_hibernate_seconds)
+        if guard.in_window(self.window, at):
+            self.mode = self.night_mode()
+            self.idle_since = None
+            reason = self.busy(self.mode)
+            if reason:
+                self.set_state("hibernating", reason)
+                return float(s.llm_hibernate_seconds)
+        else:
+            until = guard.seconds_until_window(self.window, at)
+            if not s.llm_idle:
+                self.mode = None
+                self.set_state("sleeping", f"outside {s.llm_window}")
+                return min(until, 600.0)
+            self.mode = self.idle_mode()
+            reason = self.busy(self.mode)
+            if reason:
+                self.idle_since = None
+                self.set_state("sleeping", f"outside {s.llm_window}, waiting for an idle Pi: {reason}")
+                return max(1.0, min(until, float(IDLE_CHECK)))
+            if self.idle_since is None:
+                self.idle_since = self.clock()
+            idle_for = self.clock() - self.idle_since
+            if idle_for < s.llm_idle_after:
+                self.set_state("sleeping", f"outside {s.llm_window}, Pi idle for {idle_for / 60:.0f} of "
+                                           f"{s.llm_idle_after / 60:.0f} minutes")
+                return max(1.0, min(until, float(IDLE_CHECK), s.llm_idle_after - idle_for))
+        mode = self.mode
+        llm.threads = mode.threads
         if time.monotonic() - self.last_plan > PLAN_EVERY or self.last_plan == 0:
             log.info("curator queued: %s", queue.plan(self.conn, s))
             self.last_plan = time.monotonic()
-        batch = queue.pick(self.conn, s, s.llm_batch_size)
+        batch = queue.pick(self.conn, s, mode.batch_size)
         if not batch:
             self.set_state("idle", "nothing to do")
             return float(IDLE_SLEEP)
-        self.set_state("working")
+        self.set_state("working", None if mode.name == "night" else "while the Pi is idle")
         for i, job in enumerate(batch):
             if self.stop:
                 break
             if i:  # the first job was just checked
-                if not guard.in_window(self.window, datetime.now()):
-                    break
-                reason = guard.busy_reason(s)
+                if guard.in_window(self.window, datetime.now()) != (mode.name == "night"):
+                    break  # the window opened or closed: the next step picks the mode
+                reason = self.busy(mode)
                 if reason:
+                    if mode.name == "idle":
+                        self.idle_since = None
+                        self.set_state("sleeping", f"outside {s.llm_window}, waiting for an idle Pi: {reason}")
+                        return float(IDLE_CHECK)
                     self.set_state("hibernating", reason)
                     return float(s.llm_hibernate_seconds)
             if not self.run_job(llm, job):
                 return float(IDLE_SLEEP)
-        self.set_state("resting", "between batches")
-        return float(s.llm_batch_pause)
+        self.set_state("resting", "between batches" if mode.name == "night" else "between photos, Pi idle")
+        return float(mode.pause)
 
     def run(self) -> None:
         s = self.settings
@@ -188,8 +245,10 @@ class Curator:
                 self.set_state("off", "LLM_URL is not set")
                 self.sleep(3600)
             return
-        log.info("curator started: model %s at %s, window %s, hibernates at %.0f%% CPU",
-                 s.llm_model, s.llm_url, s.llm_window, s.llm_max_cpu)
+        log.info("curator started: model %s at %s, window %s, hibernates at %.0f%% CPU; %s",
+                 s.llm_model, s.llm_url, s.llm_window, s.llm_max_cpu,
+                 f"outside the window only after {s.llm_idle_after}s under {s.llm_idle_max_cpu:.0f}% CPU"
+                 if s.llm_idle else "nothing outside the window")
         llm = LlmClient(s)
         try:
             while not self.stop:

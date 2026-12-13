@@ -124,8 +124,27 @@ What it does, in this order:
 When it runs: inside `LLM_WINDOW` (01:00-06:30), batches of `LLM_BATCH_SIZE` (4) with
 `LLM_BATCH_PAUSE` (20 s) between them. Before every job it measures the whole board; at
 `LLM_MAX_CPU` (80%), under `LLM_MIN_FREE_MB` free memory, or at `LLM_MAX_TEMP_C`, it
-hibernates for `LLM_HIBERNATE_SECONDS` and looks again. The model server unloads the
-model after 10 idle minutes, so the RAM is back by day; it has `mem_limit: 6g` and a
+hibernates for `LLM_HIBERNATE_SECONDS` and looks again.
+
+By day (outside the window) it also works, at a lower priority, while the Pi is idle
+(`LLM_IDLE=1`, the default; 0 turns it off):
+
+| | Night (`LLM_WINDOW`) | Day, Pi idle |
+| --- | --- | --- |
+| Starts when | the window opens | the board stayed under `LLM_IDLE_MAX_CPU` (25%) for `LLM_IDLE_AFTER` (600 s) |
+| Stops at | `LLM_MAX_CPU` (80%) | `LLM_IDLE_MAX_CPU` (25%); the idle wait starts over |
+| Jobs per batch | `LLM_BATCH_SIZE` (4) | `LLM_IDLE_BATCH_SIZE` (1) |
+| Rest between batches | `LLM_BATCH_PAUSE` (20 s) | `LLM_IDLE_BATCH_PAUSE` (180 s) |
+| Threads | `LLM_THREADS` (6) | `LLM_IDLE_THREADS` (0: the same) |
+
+The board is measured between jobs, so a job already running (a few minutes per photo)
+finishes first. The model server also has a low CPU share (`cpu_shares: 256`): when
+Seafile and the model want the same cores, Seafile gets four times as much. A different
+`LLM_IDLE_THREADS` makes Ollama reload the model when the mode changes (a minute or so).
+`GET /status` shows the `mode` (night or idle) in `curator`.
+
+The model server unloads the model after 10 idle minutes, so the RAM comes back when
+the curator stops; it has `mem_limit: 6g` and a
 high OOM score, so if memory ever runs out the kernel kills it, never MariaDB.
 The model server runs on cores 2-7 with `LLM_THREADS=6`; keep the two equal. Without
 `LLM_THREADS` Ollama starts one thread per core of the whole board, and the threads it

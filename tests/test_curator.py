@@ -1,5 +1,6 @@
 """The curator: guard, queue order, the three tasks with a fake model, the API around them."""
 
+import dataclasses
 import hashlib
 import json
 from datetime import date, datetime
@@ -259,8 +260,60 @@ def test_hibernates_when_busy_and_sleeps_outside_the_window(client, seafile, con
     assert len(qwen.calls) == 1
 
     cur.window = guard.parse_window("01:00-06:00")
+    cur.settings = dataclasses.replace(cur.settings, llm_idle=False)
     assert cur.step(cl, at=datetime(2026, 12, 12, 23, 0)) == 600  # sleeps (in steps of at most 10 minutes)
     assert len(qwen.calls) == 1
+
+
+def test_works_by_day_only_while_the_pi_is_idle_and_more_gently(client, seafile, conn, env, qwen, monkeypatch):
+    _library(client, seafile, conn, env)
+    cur = Curator()
+    cur.conn = conn
+    cur.window = guard.parse_window("01:00-06:00")
+    cur.settings = dataclasses.replace(cur.settings, llm_idle_after=600, llm_idle_threads=3)
+    cl = llm_mod.LlmClient(cur.settings)
+    noon = datetime(2026, 12, 12, 12, 0)
+    limits = []
+
+    def busy(settings, cpu=None, max_cpu=None):
+        limits.append(max_cpu)
+        return answer
+
+    monkeypatch.setattr(guard, "busy_reason", busy)
+    clock = [1000.0]
+    cur.clock = lambda: clock[0]
+
+    # Someone is using the Pi: nothing runs, it looks again in a minute.
+    answer = "cpu 40% >= 25%"
+    assert cur.step(cl, at=noon) == 60 and qwen.calls == []
+    assert limits == [25.0]  # the stricter idle limit, not the night's 80%
+    state = json.loads(conn.execute("SELECT value FROM kv WHERE key = 'curator_state'").fetchone()[0])
+    assert state["state"] == "sleeping" and state["mode"] == "idle" and "waiting for an idle Pi" in state["reason"]
+
+    # Quiet, but not for long enough yet.
+    answer = None
+    assert cur.step(cl, at=noon) == 60 and qwen.calls == []
+    clock[0] += 300
+    assert cur.step(cl, at=noon) == 60 and qwen.calls == []
+
+    # Ten quiet minutes: one photo, fewer threads, then a long rest.
+    clock[0] += 300
+    assert cur.step(cl, at=noon) == cur.settings.llm_idle_batch_pause == 180
+    assert len(qwen.calls) == 1 and qwen.calls[0]["options"]["num_thread"] == 3
+    state = json.loads(conn.execute("SELECT value FROM kv WHERE key = 'curator_state'").fetchone()[0])
+    assert state["state"] == "resting" and state["mode"] == "idle"
+
+    # Activity again: it stops and the ten minutes start over.
+    answer = "cpu 30% >= 25%"
+    assert cur.step(cl, at=noon) == 60
+    answer = None
+    assert cur.step(cl, at=noon) == 60 and len(qwen.calls) == 1
+
+    # At night: the night's limits, batch and threads, no waiting for idle.
+    limits.clear()
+    assert cur.step(cl, at=datetime(2026, 12, 13, 2, 0)) == cur.settings.llm_batch_pause
+    assert limits == [None] and len(qwen.calls) == 2  # (the real clock says day: the batch stops after one job)
+    assert qwen.calls[-1]["options"]["num_thread"] == 6
 
 
 def test_model_server_down_leaves_jobs_pending(client, seafile, conn, env, qwen):

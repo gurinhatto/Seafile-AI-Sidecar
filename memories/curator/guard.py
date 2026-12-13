@@ -1,4 +1,5 @@
-"""When the curator may run: inside its time window, and only while the board has room.
+"""When the curator may run: inside its time window (or outside it while the board is idle),
+and only while the board has room.
 
 CPU and memory are read from /proc, which in a container shows the whole board
 (Seafile, MariaDB and the other containers included), which is what matters here.
@@ -53,11 +54,13 @@ def max_temp_c(pattern: str = "/sys/class/thermal/thermal_zone*/temp") -> float 
     return max(temps) if temps else None
 
 
-def busy_reason(settings: Settings, cpu: float | None = None) -> str | None:
-    """Why the curator should hibernate now, or None when it may work."""
+def busy_reason(settings: Settings, cpu: float | None = None, max_cpu: float | None = None) -> str | None:
+    """Why the curator should hibernate now, or None when it may work.
+    max_cpu: the CPU limit, default LLM_MAX_CPU (the night's); idle time uses a lower one."""
     cpu = cpu_percent() if cpu is None else cpu
-    if cpu is not None and cpu >= settings.llm_max_cpu:
-        return f"cpu {cpu:.0f}% >= {settings.llm_max_cpu:.0f}%"
+    limit = settings.llm_max_cpu if max_cpu is None else max_cpu
+    if cpu is not None and cpu >= limit:
+        return f"cpu {cpu:.0f}% >= {limit:.0f}%"
     mem = mem_available_mb()
     if mem is not None and mem < settings.llm_min_free_mb:
         return f"memory {mem} MB free < {settings.llm_min_free_mb} MB"

@@ -118,6 +118,13 @@ class Settings:
     # Threads for the model (Ollama): set it to the number of cores in the llm container's cpuset.
     # 0 lets Ollama choose, and it counts all the board's cores, not the container's.
     llm_threads: int = field(default_factory=lambda: _int("LLM_THREADS", 0))
+    # Outside LLM_WINDOW: work only while the Pi is idle, more gently than at night.
+    llm_idle: bool = field(default_factory=lambda: _bool("LLM_IDLE", True))
+    llm_idle_max_cpu: float = field(default_factory=lambda: _float("LLM_IDLE_MAX_CPU", 25.0))  # % of the whole board
+    llm_idle_after: int = field(default_factory=lambda: _int("LLM_IDLE_AFTER", 600))  # seconds idle before starting
+    llm_idle_batch_size: int = field(default_factory=lambda: _int("LLM_IDLE_BATCH_SIZE", 1))
+    llm_idle_batch_pause: int = field(default_factory=lambda: _int("LLM_IDLE_BATCH_PAUSE", 180))
+    llm_idle_threads: int = field(default_factory=lambda: _int("LLM_IDLE_THREADS", 0))  # 0: same as LLM_THREADS
     llm_auto_pull: bool = field(default_factory=lambda: _bool("LLM_AUTO_PULL", True))  # Ollama: download LLM_MODEL if missing
     llm_language: str = field(default_factory=lambda: _env("LLM_LANGUAGE", "English") or "English")
 
