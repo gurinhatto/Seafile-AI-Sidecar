@@ -168,6 +168,7 @@ lat, lon, camera, tags` plus thumbnail links.
 | `GET /people/naming?limit=3` | Unnamed people worth a name, most photos first: the app's "Who is this?" prompts |
 | `GET /people/{id}/media` | A person's photos |
 | `DELETE /people/{id}/faces/{face}`, `POST /people/{id}/reject {face_ids, media_ids}` | "Not this person" for one face, or several faces or whole photos. Remembered for that person only: the face may move to the next most similar person at once (`moved_to`), and is a counter-example for new faces |
+| `POST /people/{id}/move {face_ids, media_ids, to \| name}` | "These are someone else": faces or whole photos leave this person's album for another person (`to`), or for a new one (`name`, or neither). Both answers are remembered, and the two people are never suggested for merging. Returns `{moved, face_ids, person, to}` |
 | `POST /people/{id}/faces {face_ids}` | "Yes, this is them" or "this is actually them": the faces join the person for good |
 | `GET /people/{id}/candidates` | "Is this them?": unassigned faces that look like the person, with the feedback applied |
 | `GET /people/merge-suggestions`, `POST /people/{id}/distinct {other}` | "Are these the same person?" pairs; merge with `PATCH merge_into`, or mark them different (never asked again) |

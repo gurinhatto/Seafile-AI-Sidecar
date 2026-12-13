@@ -373,6 +373,34 @@ def add_faces(person_id: int, body: FacesBody, user: CurrentUser = Depends(curre
     return {"added": len(done), "person": _person_by_id(conn, person_id)}
 
 
+class MoveBody(FacesBody):
+    to: int | None = None     # the person they really are
+    name: str | None = None   # or a new person, with this name
+
+
+@router.post("/people/{person_id}/move")
+def move(person_id: int, body: MoveBody, user: CurrentUser = Depends(current_user),
+         conn: sqlite3.Connection = Depends(get_db)):
+    """'These are someone else' (select mode in the person's album): faces or whole photos go
+    from this person to another one, or to a new person when `to` is left out. This person
+    never gets them back from clustering, and the two are never suggested for merging."""
+    _own_person(conn, user.id, person_id)
+    if body.to is not None:
+        _own_person(conn, user.id, body.to)
+        if body.to == person_id:
+            raise HTTPException(400, "pick another person")
+    name = (body.name or "").strip() or None
+    if body.to is not None and name:
+        raise HTTPException(400, "give to or name, not both")
+    with transaction(conn):
+        ids = body.face_ids + people_mod.faces_in_photos(conn, user.id, person_id, body.media_ids)
+        if not ids:
+            raise HTTPException(400, "no faces of this person in the selection")
+        target, done = people_mod.move_faces(conn, user.id, person_id, ids, body.to, name)
+    return {"moved": len(done), "face_ids": done, "person": _person_by_id(conn, person_id),
+            "to": _person_by_id(conn, target) if target is not None else None}
+
+
 @router.get("/people/{person_id}/candidates")
 def candidates(person_id: int, limit: int = Query(20, ge=1, le=100), user: CurrentUser = Depends(current_user),
                conn: sqlite3.Connection = Depends(get_db)):

@@ -368,6 +368,26 @@ def assign_faces(conn: sqlite3.Connection, user_id: int, person_id: int, face_id
     return done
 
 
+def move_faces(conn: sqlite3.Connection, user_id: int, person_id: int, face_ids: list[int],
+               to: int | None, name: str | None = None) -> tuple[int | None, list[int]]:
+    """'These are someone else': the faces leave this person for good (remembered, like a
+    rejection) and join the other person for good. With no other person, a new one is made
+    (named when name is given); with no faces of this person, nothing happens and nobody is made. The two are also marked as different people, so they are
+    never suggested for merging. Returns (target person, moved face ids)."""
+    own = [r[0] for r in conn.execute(
+        f"SELECT id FROM faces WHERE person_id = ? AND user_id = ? AND removed = 0 AND id IN ({','.join('?' * len(face_ids))})",
+        (person_id, user_id, *face_ids))] if face_ids else []
+    if not own:
+        return to, []
+    if to is None:
+        to = conn.execute("INSERT INTO people (user_id, name, created_at) VALUES (?, ?, ?)",
+                          (user_id, name, now())).lastrowid
+    reject_faces(conn, user_id, person_id, own, threshold=None)
+    done = assign_faces(conn, user_id, to, own)
+    mark_distinct(conn, user_id, person_id, to)
+    return to, done
+
+
 def faces_in_photos(conn: sqlite3.Connection, user_id: int, person_id: int, media_ids: list[int]) -> list[int]:
     """This person's faces in these photos (a photo can show them more than once)."""
     if not media_ids:

@@ -134,3 +134,45 @@ def test_merge_suggestions_merge_and_different_people(client, seafile, conn):
     assert client.post(f"/memories/v1/people/{p1}/reject", json={"face_ids": faces[p1]}, headers=oh).status_code == 404
     assert client.get(f"/memories/v1/people/{p1}/candidates", headers=oh).status_code == 404
     assert client.get("/memories/v1/people/merge-suggestions", headers=oh).json()["pairs"] == []
+
+
+def test_move_photos_from_one_album_to_another_person(client, seafile, conn):
+    h, uid, rng, ana, lookalike = _setup(client, seafile, conn)
+    for _ in range(8):
+        _face(conn, uid, ana, rng)
+    people.recluster(conn, uid, T)
+    pa = conn.execute("SELECT id FROM people").fetchone()[0]
+    look = []
+    for _ in range(3):
+        fid, mid, emb = _face(conn, uid, lookalike, rng)
+        assert people.assign_new_face(conn, uid, fid, emb, T) == pa
+        look.append((fid, mid))
+
+    # Two look-alike photos in Ana's album are really Bea, who has no album yet: a new person.
+    r = client.post(f"/memories/v1/people/{pa}/move",
+                    json={"media_ids": [look[0][1]], "face_ids": [look[1][0]], "name": "Bea"}, headers=h).json()
+    pb = r["to"]["id"]
+    assert r["moved"] == 2 and r["to"]["name"] == "Bea" and r["to"]["count"] == 2 and r["person"]["count"] == 9
+    src = {row[0]: row[1] for row in conn.execute("SELECT id, assign_source FROM faces WHERE person_id = ?", (pb,))}
+    assert src == {look[0][0]: "manual", look[1][0]: "manual"}
+    assert conn.execute("SELECT COUNT(*) FROM face_rejections WHERE person_id = ?", (pa,)).fetchone()[0] == 2
+    assert conn.execute("SELECT 1 FROM people_distinct WHERE a = ? AND b = ?", (min(pa, pb), max(pa, pb))).fetchone()
+
+    # The third goes to the existing Bea; clustering again leaves them where the user put them.
+    r = client.post(f"/memories/v1/people/{pa}/move", json={"face_ids": [look[2][0]], "to": pb}, headers=h).json()
+    assert r["moved"] == 1 and r["to"]["count"] == 3
+    people.recluster(conn, uid, T)
+    assert {row[0] for row in conn.execute("SELECT id FROM faces WHERE person_id = ?", (pb,))} == {f for f, _ in look}
+    pairs = client.get("/memories/v1/people/merge-suggestions", headers=h).json()["pairs"]
+    assert not any({p["a"]["id"], p["b"]["id"]} == {pa, pb} for p in pairs)
+
+    # Errors: the same person, both to and name, a face that is not in this album.
+    assert client.post(f"/memories/v1/people/{pa}/move", json={"face_ids": [1], "to": pa}, headers=h).status_code == 400
+    assert client.post(f"/memories/v1/people/{pa}/move", json={"face_ids": [1], "to": pb, "name": "X"},
+                       headers=h).status_code == 400
+    assert client.post(f"/memories/v1/people/{pa}/move", json={"face_ids": [look[0][0]], "to": pb},
+                       headers=h).json()["moved"] == 0
+    n = conn.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+    r = client.post(f"/memories/v1/people/{pa}/move", json={"face_ids": [look[0][0]], "name": "Nobody"}, headers=h).json()
+    assert r["moved"] == 0 and r["to"] is None and conn.execute("SELECT COUNT(*) FROM people").fetchone()[0] == n
+    assert client.post(f"/memories/v1/people/{pa}/move", json={"to": 99999, "face_ids": [1]}, headers=h).status_code == 404
