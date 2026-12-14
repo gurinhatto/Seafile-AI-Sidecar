@@ -147,6 +147,7 @@ def get_db():
 
 def current_user(request: Request, response: Response, conn: sqlite3.Connection = Depends(get_db)) -> CurrentUser:
     user = validate_token(conn, parse_token(request.headers.get("Authorization")))
+    request.state.user_id = user.id  # for the request log line
     if user.seafile_unreachable:
         response.headers["X-Seafile-Unreachable"] = "1"
     return user

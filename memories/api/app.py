@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from ..crypto import MissingSecretKey
-from . import routes_ai, routes_auth, routes_cleanup, routes_files, routes_media, routes_music, routes_stories
+from . import requestlog, routes_ai, routes_auth, routes_cleanup, routes_files, routes_media, routes_music, routes_stories
 
 log = logging.getLogger(__name__)
 PREFIX = "/memories/v1"
@@ -30,6 +30,7 @@ def create_app() -> FastAPI:
         app.include_router(module.router, prefix=PREFIX)
     app.include_router(routes_auth.health_router)
     app.include_router(routes_auth.health_router, prefix=PREFIX)
+    requestlog.install(app)
 
     @app.exception_handler(MissingSecretKey)
     def _no_key(_request, _exc):  # pragma: no cover - configuration error

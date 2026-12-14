@@ -32,6 +32,7 @@ from datetime import datetime
 
 from ..config import Settings, get_settings
 from ..db import connect, kv_set, now
+from ..logs import duration, n
 from . import guard, queue
 from .llm import LlmBadAnswer, LlmClient, LlmUnavailable
 from .tasks import TASKS
@@ -41,6 +42,21 @@ log = logging.getLogger("memories.curator")
 PLAN_EVERY = 3600
 IDLE_SLEEP = 300
 IDLE_CHECK = 60  # outside the window: how often to look whether the Pi is idle
+
+
+KIND_PLURAL = {"caption": "captions", "story": "story titles", "person": "album titles"}
+
+
+def describe_job(job) -> str:
+    """'caption for photo 1234', 'title for story story_ab12', 'album title for person 12'."""
+    kind, target = job["kind"], job["target"]
+    if kind == "caption":
+        return f"caption for photo {target}"
+    if kind == "story":
+        return f"title for story {target}"
+    if kind == "person":
+        return f"album title for person {target}"
+    return f"{kind} {target}"
 
 
 class Mode:
@@ -74,7 +90,7 @@ class Curator:
             "mode": self.mode.name if self.mode else None,
         }))
         if state != self._state:
-            log.info("curator %s%s", state, f": {reason}" if reason else "")
+            log.info("now %s%s", state, f": {reason}" if reason else "")
             self._state = state
 
     def sleep(self, seconds: float) -> None:
@@ -99,7 +115,8 @@ class Curator:
         except Exception as e:
             attempts = job["attempts"] + 1
             status = "error" if attempts >= self.settings.max_job_attempts else "pending"
-            log.warning("curator job %s (%s %s) failed: %s", job["id"], job["kind"], job["target"], e)
+            log.warning("%s failed (attempt %d of %d): %s", describe_job(job), attempts,
+                        self.settings.max_job_attempts, e)
             self.conn.execute(
                 "UPDATE llm_jobs SET status = ?, attempts = ?, error = ?, updated_at = ? WHERE id = ?",
                 (status, attempts, f"{type(e).__name__}: {e}"[:500], now(), job["id"]),
@@ -108,7 +125,10 @@ class Curator:
         self.conn.execute("UPDATE llm_jobs SET status = 'done', error = NULL, updated_at = ? WHERE id = ?",
                           (now(), job["id"]))
         self.done_since_start += 1
-        log.debug("curator %s %s in %.1fs", job["kind"], job["target"], time.monotonic() - started)
+        left = self.conn.execute("SELECT COUNT(*) FROM llm_jobs WHERE kind = ? AND status = 'pending'",
+                                 (job["kind"],)).fetchone()[0]
+        log.info("%s done in %s | %s %s left", describe_job(job), duration(time.monotonic() - started), n(left),
+                 KIND_PLURAL.get(job["kind"], job["kind"]))
         return True
 
     # -- the model -------------------------------------------------------------------------
@@ -209,7 +229,9 @@ class Curator:
         mode = self.mode
         llm.threads = mode.threads
         if time.monotonic() - self.last_plan > PLAN_EVERY or self.last_plan == 0:
-            log.info("curator queued: %s", queue.plan(self.conn, s))
+            planned = queue.plan(self.conn, s)
+            added = ", ".join(f"{n(v)} {KIND_PLURAL.get(k, k)}" for k, v in planned.items() if v)
+            log.info("added to the queue: %s", added or "nothing new")
             self.last_plan = time.monotonic()
         batch = queue.pick(self.conn, s, mode.batch_size)
         if not batch:
@@ -237,16 +259,16 @@ class Curator:
 
     def run(self) -> None:
         s = self.settings
-        n = queue.reset_running(self.conn)
-        if n:
-            log.info("curator resumed %d interrupted jobs", n)
+        resumed = queue.reset_running(self.conn)
+        if resumed:
+            log.info("resumed %d interrupted jobs", resumed)
         if not s.llm_url:
             log.warning("LLM_URL is not set: the curator has nothing to talk to and stays idle")
             while not self.stop:
                 self.set_state("off", "LLM_URL is not set")
                 self.sleep(3600)
             return
-        log.info("curator started: model %s at %s, window %s, hibernates at %.0f%% CPU; %s",
+        log.info("started: model %s at %s, window %s, hibernates at %.0f%% CPU; %s",
                  s.llm_model, s.llm_url, s.llm_window, s.llm_max_cpu,
                  f"outside the window only after {s.llm_idle_after}s under {s.llm_idle_max_cpu:.0f}% CPU"
                  if s.llm_idle else "nothing outside the window")
@@ -261,7 +283,7 @@ class Curator:
                 self.sleep(wait)
         finally:
             llm.close()
-        log.info("curator stopped")
+        log.info("stopped")
 
 
 def main() -> None:

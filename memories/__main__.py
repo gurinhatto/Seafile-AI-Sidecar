@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import sys
 from datetime import date
@@ -25,11 +24,10 @@ def _user_id(conn, email: str) -> int:
 
 
 def main(argv: list[str]) -> None:
-    logging.basicConfig(
-        level=os.environ.get("LOG_LEVEL", "INFO"),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
     cmd = argv[0] if argv else "help"
+    from .logs import setup
+
+    setup(cmd if cmd in ("api", "worker", "curator") else "cmd")
     if cmd == "api":
         import uvicorn
 
@@ -43,7 +41,8 @@ def main(argv: list[str]) -> None:
             workers=int(os.environ.get("API_WORKERS", "1")),
             proxy_headers=True,
             forwarded_allow_ips="*",
-            access_log=False,  # access logs would include query strings; keep them out
+            access_log=False,  # its lines include query strings; memories.api.requestlog logs calls instead
+            log_config=None,   # keep the format set above
         )
     elif cmd == "worker":
         from .db import migrate

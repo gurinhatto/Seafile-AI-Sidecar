@@ -31,15 +31,38 @@ from .db import connect, kv_get, kv_set, now
 from .indexer.crawler import crawl_user, purge_missing
 from .indexer.geo import get_geocoder
 from .indexer.process import index_one
+from .logs import n, plural
 from .music import catalog as music_catalog
 from .ops import backup, check_alerts, disk
 from .seafile import SeafileAuthError, SeafileClient, SeafileError, SeafileUnavailable
 from .stories.builder import build_stories
 from .stories.render import run_pending_render
 
+PROGRESS_EVERY = 60          # seconds between "last minute: ..." lines
+QUIET_NOTE_EVERY = 600       # with work waiting but nothing done, say why at most this often
+STAGE_WORDS = {"embed": "tagged", "faces": "checked for faces", "aesthetic": "scored", "ocr": "read for text"}
 MUSIC_WINDOW_HOURS = 4  # the weekly music fetch starts only from NIGHTLY_HOUR to this many hours later
 
 log = logging.getLogger("memories.worker")
+
+
+def describe_crawl(stats) -> str:
+    """CrawlStats -> 'checked 3 libraries: 15 new files, 1 changed, 2 gone'."""
+    parts = []
+    for count, word in ((stats.added, "new"), (stats.changed, "changed"), (stats.missing, "gone"),
+                        (stats.returned, "back")):
+        if count:
+            parts.append(f"{n(count)} {word}")
+    walked = f"checked {plural(stats.repos_walked, 'library', 'libraries')}"
+    unchanged = stats.repos_seen - stats.repos_walked - stats.repos_skipped_encrypted
+    if unchanged > 0:
+        walked += f" ({n(unchanged)} unchanged)"
+    line = walked + (": " + ", ".join(parts) + " files" if parts else ": no changes")
+    if stats.repos_skipped_encrypted:
+        line += f"; skipped {plural(stats.repos_skipped_encrypted, 'encrypted library', 'encrypted libraries')}"
+    if stats.errors:
+        line += f"; {plural(len(stats.errors), 'error')}: {stats.errors[0][:120]}"
+    return line
 
 
 class Worker:
@@ -51,6 +74,10 @@ class Worker:
         self.stop = False
         self.seafile_down_until = 0.0
         self.music_proc: subprocess.Popen | None = None
+        self.progress_last: dict[str, int] | None = None
+        self.progress_at = 0.0
+        self.quiet_note_at = 0.0
+        self.caught_up = False
 
     # -- helpers ----------------------------------------------------------------
 
@@ -90,7 +117,7 @@ class Worker:
             try:
                 with SeafileClient(token) as sf:
                     stats = crawl_user(self.conn, user["id"], sf, force=user["id"] in requested)
-                log.info("crawl user %s: %s", user["id"], stats)
+                log.info("crawl user %s: %s", user["id"], describe_crawl(stats))
             except SeafileAuthError:
                 log.warning("Seafile rejected the stored token of user %s; waiting for a new login", user["id"])
                 forget_token(self.conn, user["id"], needs_login=True)
@@ -267,6 +294,77 @@ class Worker:
         kv_set(self.conn, "nightly_date", today)
         log.info("nightly tasks done")
 
+    # -- progress in the log -------------------------------------------------------------
+
+    def counts(self) -> dict[str, int]:
+        c: dict[str, int] = {}
+        for r in self.conn.execute("SELECT status, COUNT(*) AS n FROM media GROUP BY status"):
+            c[f"media_{r['status']}"] = r["n"]
+        for r in self.conn.execute("SELECT stage, status, COUNT(*) AS n FROM jobs GROUP BY stage, status"):
+            c[f"{r['stage']}_{r['status']}"] = r["n"]
+        for r in self.conn.execute("SELECT status, COUNT(*) AS n FROM file_text GROUP BY status"):
+            c[f"doc_{r['status']}"] = r["n"]
+        return c
+
+    def log_progress(self, force: bool = False) -> str | None:
+        """Every minute, one line on what got done and what is waiting. Returns the line."""
+        t = time.monotonic()
+        if not force and t - self.progress_at < PROGRESS_EVERY:
+            return None
+        self.progress_at = t
+        c = self.counts()
+        last, self.progress_last = self.progress_last, c
+        if last is None:
+            return None  # the first look only sets the baseline
+
+        def delta(key: str) -> int:
+            return max(0, c.get(key, 0) - last.get(key, 0))
+
+        done = []
+        if delta("media_indexed"):
+            done.append(f"{plural(delta('media_indexed'), 'photo')} and videos indexed")
+        for stage, words in STAGE_WORDS.items():
+            if delta(f"{stage}_done"):
+                done.append(f"{n(delta(f'{stage}_done'))} {words}")
+        docs = delta("doc_done") + delta("doc_skipped")
+        if docs:
+            done.append(f"{plural(docs, 'document')} read for file search")
+        failed = sum(delta(k) for k in c if k.endswith("_error"))
+        if failed:
+            done.append(f"{n(failed)} failed (see the warnings above)")
+
+        to_index = c.get("media_new", 0)
+        ai_waiting = sum(v for k, v in c.items() if k.split("_")[0] in STAGE_WORDS and k.endswith("_pending"))
+        waiting = []
+        if to_index:
+            waiting.append(f"{n(to_index)} to index")
+        if ai_waiting:
+            waiting.append(f"{n(ai_waiting)} AI jobs")
+        tail = f" | waiting: {', '.join(waiting)}" if waiting else " | all caught up"
+
+        if done:
+            self.caught_up = not waiting
+            line = "last minute: " + ", ".join(done) + tail
+        elif not waiting:
+            if self.caught_up:
+                return None
+            self.caught_up = True
+            line = "all caught up: nothing to index or analyse"
+        else:
+            self.caught_up = False
+            if t - self.quiet_note_at < QUIET_NOTE_EVERY:
+                return None
+            self.quiet_note_at = t
+            why = []
+            if time.monotonic() < self.seafile_down_until:
+                why.append("Seafile is unreachable")
+            if not is_idle(self.settings.idle_load_threshold):
+                why.append("the Pi is busy (old photos are only analysed when it is idle)")
+            line = (f"nothing done in the last minute{tail}"
+                    + (f" ({'; '.join(why)})" if why else ""))
+        log.info(line)
+        return line
+
     # -- story music (weekly) ---------------------------------------------------------
 
     def music_command(self, first_run: bool) -> list[str]:
@@ -355,6 +453,10 @@ class Worker:
             if not did and is_idle(self.settings.idle_load_threshold):
                 did = self.doc_text_step()
             self.nightly_if_due()
+            try:
+                self.log_progress()
+            except Exception:
+                log.exception("progress line failed")
             try:
                 self.music_if_due()
             except Exception:
