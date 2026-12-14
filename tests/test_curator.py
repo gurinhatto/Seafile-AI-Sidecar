@@ -273,6 +273,7 @@ def test_works_by_day_only_while_the_pi_is_idle_and_more_gently(client, seafile,
     cur.settings = dataclasses.replace(cur.settings, llm_idle_after=600, llm_idle_threads=3)
     cl = llm_mod.LlmClient(cur.settings)
     noon = datetime(2026, 12, 12, 12, 0)
+    cur.now = lambda: noon
     limits = []
 
     def busy(settings, cpu=None, max_cpu=None):
@@ -311,8 +312,9 @@ def test_works_by_day_only_while_the_pi_is_idle_and_more_gently(client, seafile,
 
     # At night: the night's limits, batch and threads, no waiting for idle.
     limits.clear()
-    assert cur.step(cl, at=datetime(2026, 12, 13, 2, 0)) == cur.settings.llm_batch_pause
-    assert limits == [None] and len(qwen.calls) == 2  # (the real clock says day: the batch stops after one job)
+    cur.now = lambda: datetime(2026, 12, 13, 2, 0)
+    assert cur.step(cl) == cur.settings.llm_batch_pause
+    assert limits[0] is None and all(x is None for x in limits) and len(qwen.calls) > 2  # a whole batch
     assert qwen.calls[-1]["options"]["num_thread"] == 6
 
 

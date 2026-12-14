@@ -69,6 +69,13 @@ class Settings:
     # Read text inside documents up to this size for file search; 0 turns it off.
     doc_text_max_mb: int = field(default_factory=lambda: _int("DOC_TEXT_MAX_MB", 25))
     nightly_hour: int = field(default_factory=lambda: _int("NIGHTLY_HOUR", 2))
+    # Story music: a weekly fetch of CC0 / CC BY instrumental clips from archive.org (memories.music).
+    music_enabled: bool = field(default_factory=lambda: _bool("MUSIC_ENABLED", True))
+    music_dir_env: str = field(default_factory=lambda: _env("MUSIC_DIR", "") or "")  # default: DATA_DIR/music
+    music_every_days: int = field(default_factory=lambda: _int("MUSIC_EVERY_DAYS", 7))
+    music_per_style: int = field(default_factory=lambda: _int("MUSIC_PER_STYLE", 3))
+    music_first_per_style: int = field(default_factory=lambda: _int("MUSIC_FIRST_PER_STYLE", 5))
+    music_max_per_style: int = field(default_factory=lambda: _int("MUSIC_MAX_PER_STYLE", 10))
     min_free_disk_gb: float = field(default_factory=lambda: _float("MIN_FREE_DISK_GB", 2.0))
     disk_alert_percent: float = field(default_factory=lambda: _float("DISK_ALERT_PERCENT", 85.0))
     alert_webhook_url: str | None = field(default_factory=lambda: _env("ALERT_WEBHOOK_URL"))
@@ -143,6 +150,10 @@ class Settings:
     @property
     def stories_dir(self) -> Path:
         return self.cache_dir / "stories"
+
+    @property
+    def music_dir(self) -> Path:
+        return Path(self.music_dir_env) if self.music_dir_env else self.data_dir / "music"
 
     @property
     def geonames_dir(self) -> Path:

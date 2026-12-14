@@ -48,8 +48,9 @@ cp -r . /opt/memories && cd /opt/memories
 cp .env.example .env && chmod 600 .env      # then fill it in
 python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"  # -> MEMORIES_SECRET_KEY
 
-./scripts/download_geonames.sh ./data/geonames   # offline place names (Phase 1)
-./scripts/fetch_models.sh ./models               # AI models (Phase 3), read the licences
+source .env                                      # MEMORIES_DIR (see "Storage" below)
+./scripts/download_geonames.sh "${MEMORIES_DIR:-.}/data/geonames"   # offline place names (Phase 1)
+./scripts/fetch_models.sh "${MEMORIES_DIR:-.}/models"               # AI models (Phase 3), read the licences
 
 docker network ls | grep seafile-net             # must exist (created by Seafile's compose)
 lscpu -e                                         # find the fast cores, fix cpuset in compose.yml
@@ -93,6 +94,37 @@ Important settings in `.env`:
   "Highlights of December" (this month so far, when it reaches back past the last week).
 - Shuffle: one shuffle story a day, taking turns between this month, this year and all your
   photos (20 or more good photos needed). The mix stays the same all day and changes the next.
+
+### Storage: files on the HDD, the service on the SSD
+
+| Disk | What | Set in |
+| --- | --- | --- |
+| HDD (2 TB) | Seafile's files: the whole Seafile volume (libraries, version history, Seafile's logs) | Seafile's `.env`: `SEAFILE_VOLUME` |
+| HDD | Nightly backups of the Memories database | this `.env`: `BACKUP_PATH` |
+| SSD (500 GB) | Seafile's database (MariaDB) | Seafile's `.env`: `SEAFILE_MYSQL_VOLUME` |
+| SSD | One folder with `data/` (SQLite), `cache/` (thumbnails, face crops, story videos), `models/` and `ollama/`: about 25-35 GB for 100,000 photos | this `.env`: `MEMORIES_DIR` |
+
+Keep `MEMORIES_DIR` outside the versioned deploy folders (`/opt/seafile/vX`): every new
+version then uses the same database, thumbnails and model. Unset, it is the folder of
+compose.yml, as before. To move an existing install once:
+
+```bash
+sudo mkdir -p /mnt/ssd/memories /mnt/hdd/backup/memories
+sudo ./scripts/move_storage.sh /mnt/ssd/memories   # stops the services, copies, deletes nothing
+# then in .env: MEMORIES_DIR=/mnt/ssd/memories and BACKUP_PATH=/mnt/hdd/backup/memories
+docker compose --profile llm up -d
+```
+
+Check the app (people names, stories) before deleting the old `data/`, `cache/`, `models/`
+and `ollama/` next to compose.yml. A `MEMORIES_DIR` without `data/memories.db` starts an
+empty database and indexes everything again, so never switch it without copying.
+
+Moving Seafile's files to the HDD is done in Seafile's own folder: stop Seafile
+(`docker compose down` there), copy the volume (`sudo rsync -aH --info=progress2
+/opt/seafile-data/ /mnt/hdd/seafile-data/`), set `SEAFILE_VOLUME=/mnt/hdd/seafile-data` in
+Seafile's `.env`, start it again, and check a few libraries before deleting the old copy.
+Mount both disks by UUID in `/etc/fstab` (with `nofail`) so they come back after a reboot
+under the same paths.
 
 ### Optional: the curator (Qwen-VL)
 
@@ -164,7 +196,7 @@ lat, lon, camera, tags` plus thumbnail links.
 | --- | --- |
 | `POST /auth/login` | `{server?, username, password, otp?}` gives `{token, email, name}`. If 2FA is on and no code was sent: 401 `otp_required` |
 | `POST /auth/logout` | Forgets the stored token |
-| `GET /auth/me`, `GET /status` | Who am I, and indexing progress, libraries, `needs_login`, `curator` (state and queue) |
+| `GET /auth/me`, `GET /status` | Who am I, and indexing progress, libraries, `needs_login`, `curator` (state and queue), `music` (`{tracks, updated}`) |
 | `POST /crawl` | Crawl my libraries now |
 | `GET /timeline?cursor=&limit=` | `{items, days, next_cursor}`: newest first, bursts stacked, keyset cursor |
 | `GET /on-this-day?date=` | `{years: {"2024": [Media]}, months: {"2026-11": [Media]}}`: earlier years (±3 days if empty, 29 Feb on 28 Feb, small years skipped) and the same day of each of the last 11 months (3 photos or more) |
@@ -196,15 +228,48 @@ lat, lon, camera, tags` plus thumbnail links.
 | `GET /shuffle?scope=month\|year\|all&month=YYYY-MM&year=&limit=30&seed=` | `{scope, seed, total, items}`: a random mix of good photos (no screenshots, documents, blurry photos or near-identical shots). The same seed gives the same mix; without one each call is new |
 | `POST /stories/{id}/hide` | Dismiss a story, or with `{media_id}` one photo from all stories |
 | `POST /stories/{id}/render`, `GET /stories/{id}/video` | Optional 1080x1920 H.264 video |
+| `GET /music/catalog` | Story music: `catalog.json` as the worker wrote it (`{updated, tracks: [{id, style, title, artist, license, license_url, source, seconds, bytes, added}]}`), `{"tracks": []}` before the first run. `Cache-Control: no-cache` |
+| `GET /music/{id}.mp3` | One clip, `audio/mpeg`. The id must match `^[a-z0-9]+-[0-9a-f]{8}$`; anything else, or a missing file, is 404 |
 | `GET /health` (no auth) | Database, Seafile, worker, queue, disk, CPU temperature |
 
 Interactive docs: `/memories/v1/docs`.
+
+## Story music
+
+The apps play a song under each story. Once a week, in the nightly window
+(`NIGHTLY_HOUR` to 4 hours later), the worker starts `python -m memories.music.fetch`
+as a separate low-priority process: it finds instrumental tracks on archive.org that are
+**CC0 or plain CC BY** (no NC, ND or SA), cuts a 2-minute clip of each with ffmpeg
+(fade in and out, even loudness, 96 kbps) and adds it to `MUSIC_DIR`
+(default `$DATA_DIR/music`, so on the SSD with `MEMORIES_DIR`). It adds up to
+`MUSIC_PER_STYLE` (3) tracks to each of the 31 styles per run, 5 on the first run,
+until a style has `MUSIC_MAX_PER_STYLE` (10): about 4 weeks and 450 MB in all. The
+apps check the catalog at most weekly and ask before downloading anything.
+`MUSIC_ENABLED=0` turns it off. The worker container needs outbound access to
+`archive.org` and `*.archive.org`.
+
+A track is never changed once listed: phones tell tracks apart by id. Review the first
+runs (`catalog.json`, and listen) and take out unfit ones (vocals, wrong mood) **before**
+phones download them. A removed item is never picked again:
+
+```bash
+docker compose exec worker python -m memories.music.fetch --dir /opt/memories/data/music --reject jazzy-1a2b3c4d
+```
+
+A first try by hand, one style, one track:
+
+```bash
+docker compose exec worker python -m memories.music.fetch --dir /opt/memories/data/music --per-style 1 --styles jazzy
+```
+
+Credit: CC BY needs it. The apps show "title · artist · licence" while a song plays, and
+the catalog keeps the source link.
 
 ## Operations (Phase 6)
 
 - **Backups**: the worker writes `memories-YYYY-MM-DD.db` to `BACKUP_PATH` every night
   and keeps 14 days. People names, merges and dismissed stories exist only there, so
-  put backups on another disk. `scripts/backup.sh` does the same from cron. Test a restore once.
+  put backups on another disk than `MEMORIES_DIR` (the HDD when the service is on the SSD). `scripts/backup.sh` does the same from cron. Test a restore once.
 - **Re-login**: if Seafile rejects a stored token (401), the token is deleted, the user
   is marked `needs_login` and their indexing pauses until they sign in again.
 - **Seafile down**: tokens seen before still work from the local data, and responses

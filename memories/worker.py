@@ -15,9 +15,12 @@ needing login and their work pauses until they sign in again.
 from __future__ import annotations
 
 import logging
+import os
 import signal
+import subprocess
+import sys
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from . import crypto, doctext, suggestions, taglist, trash
 from .ai import people as people_mod
@@ -28,10 +31,13 @@ from .db import connect, kv_get, kv_set, now
 from .indexer.crawler import crawl_user, purge_missing
 from .indexer.geo import get_geocoder
 from .indexer.process import index_one
+from .music import catalog as music_catalog
 from .ops import backup, check_alerts, disk
 from .seafile import SeafileAuthError, SeafileClient, SeafileError, SeafileUnavailable
 from .stories.builder import build_stories
 from .stories.render import run_pending_render
+
+MUSIC_WINDOW_HOURS = 4  # the weekly music fetch starts only from NIGHTLY_HOUR to this many hours later
 
 log = logging.getLogger("memories.worker")
 
@@ -44,6 +50,7 @@ class Worker:
         self.geocoder = get_geocoder()
         self.stop = False
         self.seafile_down_until = 0.0
+        self.music_proc: subprocess.Popen | None = None
 
     # -- helpers ----------------------------------------------------------------
 
@@ -260,6 +267,60 @@ class Worker:
         kv_set(self.conn, "nightly_date", today)
         log.info("nightly tasks done")
 
+    # -- story music (weekly) ---------------------------------------------------------
+
+    def music_command(self, first_run: bool) -> list[str]:
+        s = self.settings
+        per = s.music_first_per_style if first_run else s.music_per_style
+        return [sys.executable, "-m", "memories.music.fetch", "--dir", str(s.music_dir),
+                "--per-style", str(per), "--max-per-style", str(s.music_max_per_style)]
+
+    def music_if_due(self, at: datetime | None = None) -> bool:
+        """Start the music fetch once a week in the nightly window, as a separate low-priority
+        process: it is mostly waiting on archive.org, so indexing goes on meanwhile.
+        Returns True when it started one."""
+        s = self.settings
+        if self.music_proc is not None:
+            rc = self.music_proc.poll()
+            if rc is None:
+                return False
+            summary = music_catalog.summary(s.music_dir)
+            log.info("music fetch finished (exit %s): %d tracks", rc, summary["tracks"])
+            self.music_proc = None
+            return False
+        if not s.music_enabled:
+            return False
+        at = at or datetime.now()
+        if not (s.nightly_hour <= at.hour < s.nightly_hour + MUSIC_WINDOW_HOURS):
+            return False
+        today = at.date().isoformat()
+        if kv_get(self.conn, "music_tried") == today:
+            return False  # at most one try a day, even when a run fails
+        catalog = music_catalog.load(s.music_dir)
+        updated = catalog.get("updated")
+        if updated:
+            try:
+                last = datetime.fromisoformat(updated)
+                if last.tzinfo is None:
+                    last = last.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) - last < timedelta(days=s.music_every_days):
+                    return False
+            except ValueError:
+                pass
+        kv_set(self.conn, "music_tried", today)
+        cmd = self.music_command(first_run=not catalog["tracks"])
+        log.info("music fetch start: %s", " ".join(cmd[1:]))
+        self.music_proc = subprocess.Popen(cmd, preexec_fn=lambda: os.nice(10))
+        return True
+
+    def stop_music(self) -> None:
+        if self.music_proc is not None and self.music_proc.poll() is None:
+            self.music_proc.terminate()  # safe: the catalog is saved after every track
+            try:
+                self.music_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.music_proc.kill()
+
     # -- main loop ----------------------------------------------------------------------
 
     def run(self) -> None:
@@ -294,6 +355,10 @@ class Worker:
             if not did and is_idle(self.settings.idle_load_threshold):
                 did = self.doc_text_step()
             self.nightly_if_due()
+            try:
+                self.music_if_due()
+            except Exception:
+                log.exception("music fetch could not start")
             if time.monotonic() - last_alert_check > 600:
                 check_alerts(self.conn, self.settings)
                 last_alert_check = time.monotonic()
@@ -302,6 +367,7 @@ class Worker:
                     if self.stop:
                         break
                     time.sleep(0.5)
+        self.stop_music()
         log.info("worker stopped")
 
 

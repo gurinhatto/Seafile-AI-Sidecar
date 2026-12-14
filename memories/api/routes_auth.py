@@ -96,7 +96,16 @@ def status(user: CurrentUser = Depends(current_user), conn: sqlite3.Connection =
         "libraries": [dict(r) | {"encrypted": bool(r["encrypted"])} for r in libs],
         "crawl_pending": conn.execute("SELECT 1 FROM crawl_requests WHERE user_id = ?", (user.id,)).fetchone() is not None,
         "curator": _curator(conn, user.id),
+        "music": _music(),
     }
+
+
+def _music() -> dict:
+    """Story music: how many clips the weekly fetch has collected, and when it last ran."""
+    from ..config import get_settings
+    from ..music.catalog import summary
+
+    return summary(get_settings().music_dir)
 
 
 def _curator(conn: sqlite3.Connection, user_id: int) -> dict:

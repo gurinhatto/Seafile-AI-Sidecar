@@ -62,6 +62,7 @@ class Curator:
         self.model_ready = False
         self.idle_since: float | None = None  # clock() when the board was first seen idle
         self.clock = time.monotonic
+        self.now = datetime.now  # wall clock, for the window (replaceable in tests)
         self.mode: Mode | None = None
 
     # -- state -------------------------------------------------------------------------
@@ -174,7 +175,7 @@ class Curator:
     def step(self, llm: LlmClient, at: datetime | None = None) -> float:
         """Do what is due now. Returns how long to sleep before the next step."""
         s = self.settings
-        at = at or datetime.now()
+        at = at or self.now()
         if not self.model_ready:
             wait = self.ensure_model(llm)
             if wait is not None:
@@ -219,7 +220,7 @@ class Curator:
             if self.stop:
                 break
             if i:  # the first job was just checked
-                if guard.in_window(self.window, datetime.now()) != (mode.name == "night"):
+                if guard.in_window(self.window, self.now()) != (mode.name == "night"):
                     break  # the window opened or closed: the next step picks the mode
                 reason = self.busy(mode)
                 if reason:

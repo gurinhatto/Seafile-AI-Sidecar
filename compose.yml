@@ -20,11 +20,13 @@ x-memories: &memories
   image: memories:1.0.0
   restart: unless-stopped
   env_file: .env              # chmod 600 .env  (holds MEMORIES_SECRET_KEY)
+  # MEMORIES_DIR (in .env): one folder on the SSD, outside the versioned deploy folders,
+  # so an upgrade keeps the database, thumbnails and models. Default: next to this file.
   volumes:
-    - ./data:/opt/memories/data
-    - ./cache:/opt/memories/cache
-    - ./models:/opt/memories/models:ro
-    - ${BACKUP_PATH:-./backup}:/backup
+    - ${MEMORIES_DIR:-.}/data:/opt/memories/data
+    - ${MEMORIES_DIR:-.}/cache:/opt/memories/cache
+    - ${MEMORIES_DIR:-.}/models:/opt/memories/models:ro
+    - ${BACKUP_PATH:-./backup}:/backup   # another disk than MEMORIES_DIR
   networks:
     - seafile-net
   logging: *logging
@@ -66,7 +68,7 @@ services:
 
   # -- Optional: a local vision language model (Qwen-VL) -------------------------------
   # Off unless started with the profile:  docker compose --profile llm up -d
-  # The curator downloads LLM_MODEL (qwen3-vl:4b-instruct) into ./ollama on its first start.
+  # The curator downloads LLM_MODEL (qwen3-vl:4b-instruct) into $MEMORIES_DIR/ollama on its first start.
   # The curator queues captions, story titles and album titles, and runs them in small
   # batches inside LLM_WINDOW, hibernating while the board is over LLM_MAX_CPU.
 
@@ -75,7 +77,7 @@ services:
     profiles: ["llm"]
     restart: unless-stopped
     volumes:
-      - ./ollama:/root/.ollama       # the model files (a few GB)
+      - ${MEMORIES_DIR:-.}/ollama:/root/.ollama   # the model files (a few GB)
     environment:
       OLLAMA_KEEP_ALIVE: "10m"       # unload the model when the curator is not using it: RAM back by day
       OLLAMA_NUM_PARALLEL: "1"
