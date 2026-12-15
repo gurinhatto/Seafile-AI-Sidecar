@@ -1,7 +1,8 @@
 """Optional story video: ffmpeg slideshow with a slow zoom, 1080x1920 H.264.
 
 Rendered on request only, one at a time, at low priority, from the 1024 px
-thumbnails. Set FFMPEG_VCODEC=h264_v4l2m2m (or another hardware encoder) if
+thumbnails. The worker runs each render as its own process (python -m memories
+render <story id>), so crawling and indexing go on meanwhile. Set FFMPEG_VCODEC=h264_v4l2m2m (or another hardware encoder) if
 `ffmpeg -encoders` on the Pi lists one that works; the default is software
 x264 with -preset veryfast.
 """
@@ -76,24 +77,48 @@ def render_story(conn: sqlite3.Connection, story: sqlite3.Row, settings: Setting
     return out
 
 
-def run_pending_render(conn: sqlite3.Connection, settings: Settings) -> bool:
-    job = conn.execute("SELECT * FROM story_renders WHERE status = 'pending' ORDER BY requested_at LIMIT 1").fetchone()
-    if job is None:
-        return False
-    conn.execute("UPDATE story_renders SET status = 'running', updated_at = ? WHERE story_id = ?", (now(), job["story_id"]))
-    story = conn.execute("SELECT * FROM stories WHERE id = ?", (job["story_id"],)).fetchone()
+def run_render(conn: sqlite3.Connection, settings: Settings, story_id: str) -> str:
+    """Render one requested story video and record the result. Returns the final status."""
+    conn.execute("UPDATE story_renders SET status = 'running', updated_at = ? WHERE story_id = ?", (now(), story_id))
+    story = conn.execute("SELECT * FROM stories WHERE id = ?", (story_id,)).fetchone()
     try:
         if story is None:
             raise ValueError("story no longer exists")
         path = render_story(conn, story, settings)
         conn.execute(
             "UPDATE story_renders SET status = 'done', path = ?, error = NULL, updated_at = ? WHERE story_id = ?",
-            (str(path), now(), job["story_id"]),
+            (str(path), now(), story_id),
         )
+        return "done"
     except Exception as e:
         err = e.stderr.decode(errors="replace")[-400:] if isinstance(e, subprocess.CalledProcessError) and e.stderr else str(e)
         conn.execute(
             "UPDATE story_renders SET status = 'error', error = ?, updated_at = ? WHERE story_id = ?",
-            (err[:500], now(), job["story_id"]),
+            (err[:500], now(), story_id),
         )
+        return "error"
+
+
+def next_pending(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM story_renders WHERE status = 'pending' ORDER BY requested_at LIMIT 1").fetchone()
+
+
+def run_pending_render(conn: sqlite3.Connection, settings: Settings) -> bool:
+    """Render the oldest request in this process (the worker starts a separate one instead)."""
+    job = next_pending(conn)
+    if job is None:
+        return False
+    run_render(conn, settings, job["story_id"])
     return True
+
+
+def queued_ahead(conn: sqlite3.Connection, story_id: str) -> int:
+    """Renders that start before this one: a running one, and pending ones asked for earlier."""
+    row = conn.execute("SELECT status, requested_at FROM story_renders WHERE story_id = ?", (story_id,)).fetchone()
+    if row is None or row["status"] != "pending":
+        return 0
+    return conn.execute(
+        """SELECT COUNT(*) FROM story_renders WHERE story_id != ? AND
+           (status = 'running' OR (status = 'pending' AND requested_at < ?))""",
+        (story_id, row["requested_at"]),
+    ).fetchone()[0]

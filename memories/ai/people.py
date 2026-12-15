@@ -162,9 +162,7 @@ def recluster(conn: sqlite3.Connection, user_id: int, threshold: float, min_clus
                     target = pid
                     break
             if target is None:
-                target = conn.execute(
-                    "INSERT INTO people (user_id, created_at) VALUES (?, ?)", (user_id, t)
-                ).lastrowid
+                target = new_person(conn, user_id, None, t)
                 stats["new_people"] += 1
                 refused_here = []
             claimed.add(target)
@@ -184,7 +182,13 @@ def recluster(conn: sqlite3.Connection, user_id: int, threshold: float, min_clus
                     new_assign[fid] = best_person(pids, sims[k], x[i], threshold, neg, rejected.get(fid, set()))
 
         conn.executemany("UPDATE faces SET person_id = ? WHERE id = ?", [(p, fid) for fid, p in new_assign.items()])
-        _cleanup_people(conn, user_id)
+        # Where each old person's faces went, so their id can follow them once they are deleted.
+        moved: dict[int, Counter] = {}
+        for f in auto:
+            old, new = f["person_id"], new_assign[f["id"]]
+            if old is not None and new is not None and new != old:
+                moved.setdefault(old, Counter())[new] += 1
+        _cleanup_people(conn, user_id, moved)
     return stats
 
 
@@ -263,14 +267,72 @@ def _centroids_from_assign(assign: dict[int, int | None], auto: list[sqlite3.Row
     return ids, c / np.maximum(np.linalg.norm(c, axis=1, keepdims=True), 1e-12)
 
 
-def _cleanup_people(conn: sqlite3.Connection, user_id: int) -> None:
+def _cleanup_people(conn: sqlite3.Connection, user_id: int, moved: dict[int, Counter] | None = None) -> None:
     # Unnamed people with no faces left disappear; named people stay even if empty.
-    conn.execute(
-        """DELETE FROM people WHERE user_id = ? AND name IS NULL
+    # A deleted person's id points on to the person holding most of their former faces.
+    gone = [r[0] for r in conn.execute(
+        """SELECT id FROM people WHERE user_id = ? AND name IS NULL
            AND id NOT IN (SELECT DISTINCT person_id FROM faces WHERE user_id = ? AND person_id IS NOT NULL)""",
         (user_id, user_id),
-    )
+    )]
+    gone_set = set(gone)
+    for pid in gone:
+        for target, _ in (moved or {}).get(pid, Counter()).most_common():
+            if target not in gone_set:
+                add_redirect(conn, user_id, pid, target)
+                break
+    conn.executemany("DELETE FROM people WHERE id = ? AND user_id = ?", [(pid, user_id) for pid in gone])
     refresh_covers(conn, user_id)
+
+
+# -- old ids of deleted people -------------------------------------------------------
+
+REDIRECT_HOPS = 5
+REDIRECT_DAYS = 30
+
+
+def add_redirect(conn: sqlite3.Connection, user_id: int, old_id: int, new_id: int) -> None:
+    """Person old_id is being deleted; its faces are now with new_id."""
+    if old_id == new_id:
+        return
+    t = now()
+    conn.execute(
+        "INSERT OR REPLACE INTO person_redirects (user_id, old_id, new_id, created_at) VALUES (?, ?, ?, ?)",
+        (user_id, old_id, new_id, t),
+    )
+    # Ids that pointed at old_id point at new_id now: chains stay one hop long.
+    conn.execute("UPDATE person_redirects SET new_id = ? WHERE user_id = ? AND new_id = ? AND old_id != ?",
+                 (new_id, user_id, old_id, new_id))
+    conn.execute("DELETE FROM person_redirects WHERE user_id = ? AND old_id = new_id", (user_id,))
+
+
+def new_person(conn: sqlite3.Connection, user_id: int, name: str | None, t: int) -> int:
+    """A new person with an id never used before: SQLite would otherwise hand out a deleted
+    person's id again, and a phone still holding that id would land on a stranger."""
+    top = conn.execute(
+        "SELECT MAX(COALESCE((SELECT MAX(id) FROM people), 0), COALESCE((SELECT MAX(old_id) FROM person_redirects), 0))"
+    ).fetchone()[0]
+    return conn.execute("INSERT INTO people (id, user_id, name, created_at) VALUES (?, ?, ?, ?)",
+                        (top + 1, user_id, name, t)).lastrowid
+
+
+def resolve(conn: sqlite3.Connection, user_id: int, person_id: int) -> int | None:
+    """The live person behind an id the app holds: itself, or where it went after a merge
+    or a re-clustering. None when the user never had such a person."""
+    pid = person_id
+    for _ in range(REDIRECT_HOPS + 1):
+        if conn.execute("SELECT 1 FROM people WHERE id = ? AND user_id = ?", (pid, user_id)).fetchone():
+            return pid
+        r = conn.execute("SELECT new_id FROM person_redirects WHERE user_id = ? AND old_id = ?",
+                         (user_id, pid)).fetchone()
+        if r is None:
+            return None
+        pid = r[0]
+    return None
+
+
+def purge_redirects(conn: sqlite3.Connection, days: int = REDIRECT_DAYS) -> int:
+    return conn.execute("DELETE FROM person_redirects WHERE created_at < ?", (now() - days * 86400,)).rowcount
 
 
 def refresh_covers(conn: sqlite3.Connection, user_id: int) -> None:
@@ -315,7 +377,8 @@ def merge(conn: sqlite3.Connection, user_id: int, source_id: int, target_id: int
     tgt = conn.execute("SELECT name FROM people WHERE id = ? AND user_id = ?", (target_id, user_id)).fetchone()
     if src and tgt and src["name"] and not tgt["name"]:
         conn.execute("UPDATE people SET name = ? WHERE id = ?", (src["name"], target_id))
-    conn.execute("DELETE FROM people WHERE id = ? AND user_id = ?", (source_id, user_id))
+    if conn.execute("DELETE FROM people WHERE id = ? AND user_id = ?", (source_id, user_id)).rowcount:
+        add_redirect(conn, user_id, source_id, target_id)
     refresh_covers(conn, user_id)
 
 
@@ -380,8 +443,7 @@ def move_faces(conn: sqlite3.Connection, user_id: int, person_id: int, face_ids:
     if not own:
         return to, []
     if to is None:
-        to = conn.execute("INSERT INTO people (user_id, name, created_at) VALUES (?, ?, ?)",
-                          (user_id, name, now())).lastrowid
+        to = new_person(conn, user_id, name, now())
     reject_faces(conn, user_id, person_id, own, threshold=None)
     done = assign_faces(conn, user_id, to, own)
     mark_distinct(conn, user_id, person_id, to)

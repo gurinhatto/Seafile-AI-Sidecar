@@ -395,6 +395,9 @@ def album_items(conn: sqlite3.Connection, user_id: int, album_id: str, cursor: s
     elif kind == "year":
         cond = "substr(m.taken_local, 1, 4) = :k"
     elif kind == "person" and key.isdigit():
+        from .ai.people import resolve  # an old id (merged or re-clustered away) shows where it went
+
+        params["k"] = resolve(conn, user_id, int(key)) or int(key)
         cond = """m.id IN (SELECT f.media_id FROM faces f JOIN people p ON p.id = f.person_id
                    WHERE f.person_id = :k AND f.removed = 0 AND p.user_id = :u)"""
     else:

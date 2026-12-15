@@ -6,7 +6,8 @@ One process, one thing at a time, so it never starves Seafile:
 3. AI jobs: new photos first, backfill only when the load average is low.
 4. Nightly: re-cluster faces, precompute tomorrow's stories, purge long-missing
    rows, back up the database, check alerts.
-5. Story videos, on request, when idle.
+5. Story videos, on request: started at once as a separate low-priority process,
+   one at a time, while the steps above go on.
 
 If Seafile answers 401 for a user, their token is deleted, they are marked as
 needing login and their work pauses until they sign in again.
@@ -31,12 +32,12 @@ from .db import connect, kv_get, kv_set, now
 from .indexer.crawler import crawl_user, purge_missing
 from .indexer.geo import get_geocoder
 from .indexer.process import index_one
-from .logs import n, plural
+from .logs import duration, n, plural
 from .music import catalog as music_catalog
 from .ops import backup, check_alerts, disk
 from .seafile import SeafileAuthError, SeafileClient, SeafileError, SeafileUnavailable
 from .stories.builder import build_stories
-from .stories.render import run_pending_render
+from .stories.render import next_pending
 
 PROGRESS_EVERY = 60          # seconds between "last minute: ..." lines
 QUIET_NOTE_EVERY = 600       # with work waiting but nothing done, say why at most this often
@@ -74,6 +75,9 @@ class Worker:
         self.stop = False
         self.seafile_down_until = 0.0
         self.music_proc: subprocess.Popen | None = None
+        self.render_proc: subprocess.Popen | None = None
+        self.render_story: str | None = None
+        self.render_started = 0.0
         self.progress_last: dict[str, int] | None = None
         self.progress_at = 0.0
         self.quiet_note_at = 0.0
@@ -285,6 +289,7 @@ class Worker:
                 log.exception("suggestions for user %s failed", uid)
         self.conn.execute("DELETE FROM kv WHERE key LIKE 'stories_built:%' AND CAST(value AS INTEGER) < ?", (now() - 7 * 86400,))
         log.info("purged %d long-missing items", purge_missing(self.conn))
+        people_mod.purge_redirects(self.conn)
         if self.settings.trash_purge_days > 0:
             self.purge_trash()
         try:
@@ -419,6 +424,61 @@ class Worker:
             except subprocess.TimeoutExpired:
                 self.music_proc.kill()
 
+    # -- story videos ---------------------------------------------------------------------
+
+    def render_command(self, story_id: str) -> list[str]:
+        return [sys.executable, "-m", "memories", "render", story_id]
+
+    def render_step(self) -> bool:
+        """A video the person asked for is not background work: start it at once, whatever
+        else is queued, as a separate low-priority process, one at a time. Returns True
+        when one finished or started."""
+        did = False
+        if self.render_proc is not None:
+            rc = self.render_proc.poll()
+            if rc is None:
+                return False
+            self._render_finished(rc)
+            did = True
+        job = next_pending(self.conn)
+        if job is None:
+            return did
+        sid = job["story_id"]
+        self.conn.execute("UPDATE story_renders SET status = 'running', updated_at = ? WHERE story_id = ?", (now(), sid))
+        waiting = self.conn.execute("SELECT COUNT(*) FROM story_renders WHERE status = 'pending'").fetchone()[0]
+        try:
+            self.render_proc = subprocess.Popen(self.render_command(sid), preexec_fn=lambda: os.nice(15))
+        except OSError as e:
+            self.conn.execute("UPDATE story_renders SET status = 'error', error = ?, updated_at = ? WHERE story_id = ?",
+                              (f"could not start: {e}"[:500], now(), sid))
+            log.error("story video %s could not start: %s", sid, e)
+            return True
+        self.render_story, self.render_started = sid, time.monotonic()
+        log.info("story video %s: started%s", sid, f" ({n(waiting)} more waiting)" if waiting else "")
+        return True
+
+    def _render_finished(self, rc: int) -> None:
+        sid, took = self.render_story, duration(time.monotonic() - self.render_started)
+        self.render_proc, self.render_story = None, None
+        row = self.conn.execute("SELECT status, error FROM story_renders WHERE story_id = ?", (sid,)).fetchone()
+        status, error = (row["status"], row["error"]) if row else ("gone", "the request was removed")
+        if status == "running":  # the process died before writing its result
+            status, error = "error", f"render process ended with code {rc}"
+            self.conn.execute("UPDATE story_renders SET status = 'error', error = ?, updated_at = ? WHERE story_id = ?",
+                              (error, now(), sid))
+        if status == "done":
+            log.info("story video %s: done in %s", sid, took)
+        else:
+            log.warning("story video %s: failed after %s: %s", sid, took, error)
+
+    def stop_render(self) -> None:
+        if self.render_proc is not None and self.render_proc.poll() is None:
+            self.render_proc.terminate()  # the request goes back to pending at the next start
+            try:
+                self.render_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.render_proc.kill()
+
     # -- main loop ----------------------------------------------------------------------
 
     def run(self) -> None:
@@ -448,8 +508,10 @@ class Worker:
                 except Exception:
                     log.exception("tag counts failed")
                 tags_dirty, last_tags = False, time.monotonic()
-            if not did and is_idle(self.settings.idle_load_threshold):
-                did = run_pending_render(self.conn, self.settings)
+            try:
+                self.render_step()  # not counted as work done: the other steps keep their pace
+            except Exception:
+                log.exception("story video step failed")
             if not did and is_idle(self.settings.idle_load_threshold):
                 did = self.doc_text_step()
             self.nightly_if_due()
@@ -470,6 +532,7 @@ class Worker:
                         break
                     time.sleep(0.5)
         self.stop_music()
+        self.stop_render()
         log.info("worker stopped")
 
 

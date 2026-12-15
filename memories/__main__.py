@@ -7,6 +7,7 @@
   backup         write a database backup now
   stories        build stories:  stories <user-email> [YYYY-MM-DD]
   recluster      re-cluster faces: recluster <user-email>
+  render         render one requested story video: render <story-id> (the worker starts it)
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ def main(argv: list[str]) -> None:
     cmd = argv[0] if argv else "help"
     from .logs import setup
 
-    setup(cmd if cmd in ("api", "worker", "curator") else "cmd")
+    setup("worker" if cmd == "render" else cmd if cmd in ("api", "worker", "curator") else "cmd")
     if cmd == "api":
         import uvicorn
 
@@ -81,6 +82,12 @@ def main(argv: list[str]) -> None:
 
         conn = connect()
         print(recluster(conn, _user_id(conn, argv[1]), get_settings().face_assign_similarity))
+    elif cmd == "render":
+        from .config import get_settings
+        from .db import connect
+        from .stories.render import run_render
+
+        sys.exit(0 if run_render(connect(), get_settings(), argv[1]) == "done" else 1)
     else:
         print(__doc__)
 

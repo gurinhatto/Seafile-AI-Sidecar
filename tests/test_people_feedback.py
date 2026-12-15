@@ -176,3 +176,56 @@ def test_move_photos_from_one_album_to_another_person(client, seafile, conn):
     r = client.post(f"/memories/v1/people/{pa}/move", json={"face_ids": [look[0][0]], "name": "Nobody"}, headers=h).json()
     assert r["moved"] == 0 and r["to"] is None and conn.execute("SELECT COUNT(*) FROM people").fetchone()[0] == n
     assert client.post(f"/memories/v1/people/{pa}/move", json={"to": 99999, "face_ids": [1]}, headers=h).status_code == 404
+
+
+def test_old_person_ids_follow_merges_and_reclustering(client, seafile, conn):
+    h, uid, rng, ana, lookalike = _setup(client, seafile, conn)
+    pa = conn.execute("INSERT INTO people (user_id, created_at) VALUES (?, 0)", (uid,)).lastrowid
+    pb = conn.execute("INSERT INTO people (user_id, created_at) VALUES (?, 0)", (uid,)).lastrowid
+    for p in (pa, pb):
+        for _ in range(3):
+            fid, _, _ = _face(conn, uid, ana, rng)
+            conn.execute("UPDATE faces SET person_id = ? WHERE id = ?", (p, fid))
+
+    # Merge A into B, then the phone (still holding A) names A: B gets the name.
+    assert client.patch(f"/memories/v1/people/{pa}", json={"merge_into": pb}, headers=h).json()["id"] == pb
+    r = client.patch(f"/memories/v1/people/{pa}", json={"name": "Ana"}, headers=h)
+    assert r.status_code == 200 and r.json()["id"] == pb and r.json()["name"] == "Ana"
+    # The same merge card answered twice: no change, no error.
+    r = client.patch(f"/memories/v1/people/{pa}", json={"merge_into": pb}, headers=h)
+    assert r.status_code == 200 and r.json()["id"] == pb and r.json()["count"] == 6
+    assert client.post(f"/memories/v1/people/{pa}/distinct", json={"other": pb}, headers=h).json() == {"ok": True}
+    assert client.get(f"/memories/v1/people/{pa}/media", headers=h).status_code == 200
+    assert len(client.get(f"/memories/v1/albums/person:{pa}/items", headers=h).json()["items"]) == 6
+    # A merge into itself, by the same id, is still a mistake.
+    assert client.patch(f"/memories/v1/people/{pb}", json={"merge_into": pb}, headers=h).status_code == 400
+
+    # Re-clustering moves all of an unnamed person's faces to another one and deletes it.
+    pc = conn.execute("INSERT INTO people (user_id, created_at) VALUES (?, 0)", (uid,)).lastrowid
+    pd = conn.execute("INSERT INTO people (user_id, created_at) VALUES (?, 0)", (uid,)).lastrowid
+    look = []
+    for _ in range(6):
+        fid, _, _ = _face(conn, uid, lookalike, rng)
+        look.append(fid)
+    conn.execute(f"UPDATE faces SET person_id = ? WHERE id IN ({','.join(map(str, look[:2]))})", (pc,))
+    conn.execute(f"UPDATE faces SET person_id = ? WHERE id IN ({','.join(map(str, look[2:]))})", (pd,))
+    people.recluster(conn, uid, T)
+    owner = conn.execute("SELECT person_id FROM faces WHERE id = ?", (look[0],)).fetchone()[0]
+    gone = pc if owner == pd else pd
+    assert conn.execute("SELECT 1 FROM people WHERE id = ?", (gone,)).fetchone() is None
+    r = client.patch(f"/memories/v1/people/{gone}", json={"name": "Bo"}, headers=h)
+    assert r.status_code == 200 and r.json()["id"] == owner and r.json()["name"] == "Bo"
+
+    # A new person never reuses a deleted id.
+    new = people.new_person(conn, uid, None, 0)
+    assert new not in (pa, pc, pd)
+
+    # Unknown ids and other users' ids still answer 404; redirects are per user.
+    assert client.patch("/memories/v1/people/99999", json={"name": "X"}, headers=h).status_code == 404
+    ben = {"Authorization": f"Token {seafile.add_user('ben', 'pw', 'ben@example.com')}"}
+    assert client.patch(f"/memories/v1/people/{pa}", json={"name": "X"}, headers=ben).status_code == 404
+
+    # Redirects are forgotten after 30 days.
+    conn.execute("UPDATE person_redirects SET created_at = 0")
+    assert people.purge_redirects(conn) >= 2
+    assert client.patch(f"/memories/v1/people/{pa}", json={"name": "X"}, headers=h).status_code == 404

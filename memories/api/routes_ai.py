@@ -259,25 +259,28 @@ class PersonPatch(BaseModel):
     skip_naming: bool | None = None  # "not now": stop asking for this person's name
 
 
-def _own_person(conn: sqlite3.Connection, user_id: int, person_id: int) -> sqlite3.Row:
-    row = conn.execute("SELECT * FROM people WHERE id = ? AND user_id = ?", (person_id, user_id)).fetchone()
-    if row is None:
+def _own_person(conn: sqlite3.Connection, user_id: int, person_id: int) -> int:
+    """The user's live person for this id: an id deleted by a merge or a re-clustering leads
+    to the person who now has those faces (the app may hold old ids). 404 otherwise."""
+    pid = people_mod.resolve(conn, user_id, person_id)
+    if pid is None:
         raise HTTPException(404, "not found")
-    return row
+    return pid
 
 
 @router.patch("/people/{person_id}")
 def patch_person(person_id: int, body: PersonPatch, user: CurrentUser = Depends(current_user),
                  conn: sqlite3.Connection = Depends(get_db)):
     """Rename, hide, merge this person into another one, or stop asking for their name."""
-    _own_person(conn, user.id, person_id)
+    if body.merge_into is not None and body.merge_into == person_id:
+        raise HTTPException(400, "cannot merge a person into themselves")
+    person_id = _own_person(conn, user.id, person_id)
     with transaction(conn):
         if body.merge_into is not None:
-            if body.merge_into == person_id:
-                raise HTTPException(400, "cannot merge a person into themselves")
-            _own_person(conn, user.id, body.merge_into)
-            people_mod.merge(conn, user.id, person_id, body.merge_into)
-            person_id = body.merge_into
+            target = _own_person(conn, user.id, body.merge_into)
+            if target != person_id:  # equal only after following an old id: already merged
+                people_mod.merge(conn, user.id, person_id, target)
+            person_id = target
         fields = body.model_dump(exclude_unset=True)
         if "name" in fields:
             name = (body.name or "").strip() or None
@@ -298,7 +301,7 @@ def patch_person(person_id: int, body: PersonPatch, user: CurrentUser = Depends(
 @router.get("/people/{person_id}/media")
 def person_media(person_id: int, cursor: str | None = None, limit: int = Query(200, ge=1, le=500),
                  user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
-    _own_person(conn, user.id, person_id)
+    person_id = _own_person(conn, user.id, person_id)
     params: dict = {"u": user.id, "p": person_id, "lim": limit + 1}
     where = ""
     if cursor:
@@ -335,7 +338,7 @@ def remove_face(person_id: int, face_id: int, user: CurrentUser = Depends(curren
                 conn: sqlite3.Connection = Depends(get_db)):
     """'This is not them' for one face. Remembered: never given to this person again, and
     used to judge new faces. The face may go to the next most similar person right away."""
-    _own_person(conn, user.id, person_id)
+    person_id = _own_person(conn, user.id, person_id)
     with transaction(conn):
         moved = people_mod.reject_faces(conn, user.id, person_id, [face_id], get_settings().face_assign_similarity)
     if face_id not in moved:
@@ -353,7 +356,7 @@ def reject(person_id: int, body: FacesBody, user: CurrentUser = Depends(current_
            conn: sqlite3.Connection = Depends(get_db)):
     """'Not this person' for several faces or photos at once (select mode in the person's album).
     Returns where each face went: another person's id, or null."""
-    _own_person(conn, user.id, person_id)
+    person_id = _own_person(conn, user.id, person_id)
     with transaction(conn):
         ids = body.face_ids + people_mod.faces_in_photos(conn, user.id, person_id, body.media_ids)
         moved = people_mod.reject_faces(conn, user.id, person_id, ids, get_settings().face_assign_similarity)
@@ -365,7 +368,7 @@ def reject(person_id: int, body: FacesBody, user: CurrentUser = Depends(current_
 def add_faces(person_id: int, body: FacesBody, user: CurrentUser = Depends(current_user),
               conn: sqlite3.Connection = Depends(get_db)):
     """'Yes, this is them' (a suggested face) or 'this is actually them' (moved from someone else)."""
-    _own_person(conn, user.id, person_id)
+    person_id = _own_person(conn, user.id, person_id)
     if body.media_ids:
         raise HTTPException(400, "give face_ids: a photo can show several people")
     with transaction(conn):
@@ -384,9 +387,9 @@ def move(person_id: int, body: MoveBody, user: CurrentUser = Depends(current_use
     """'These are someone else' (select mode in the person's album): faces or whole photos go
     from this person to another one, or to a new person when `to` is left out. This person
     never gets them back from clustering, and the two are never suggested for merging."""
-    _own_person(conn, user.id, person_id)
+    person_id = _own_person(conn, user.id, person_id)
     if body.to is not None:
-        _own_person(conn, user.id, body.to)
+        body.to = _own_person(conn, user.id, body.to)
         if body.to == person_id:
             raise HTTPException(400, "pick another person")
     name = (body.name or "").strip() or None
@@ -406,7 +409,7 @@ def candidates(person_id: int, limit: int = Query(20, ge=1, le=100), user: Curre
                conn: sqlite3.Connection = Depends(get_db)):
     """'Is this them?': faces nobody has yet that look like this person, best first.
     Answer with POST /people/{id}/faces (yes) or POST /people/{id}/reject (no)."""
-    _own_person(conn, user.id, person_id)
+    person_id = _own_person(conn, user.id, person_id)
     faces = people_mod.face_candidates(conn, user.id, person_id, limit)
     media = {m["id"]: m for m in tl.media_by_ids(conn, user.id, [m for _, m, _ in faces])}
     return {"faces": [
@@ -437,11 +440,12 @@ class DistinctBody(BaseModel):
 def distinct(person_id: int, body: DistinctBody, user: CurrentUser = Depends(current_user),
              conn: sqlite3.Connection = Depends(get_db)):
     """'These are different people': never suggest merging them again."""
-    _own_person(conn, user.id, person_id)
-    _own_person(conn, user.id, body.other)
     if body.other == person_id:
         raise HTTPException(400, "a person is not distinct from themselves")
-    people_mod.mark_distinct(conn, user.id, person_id, body.other)
+    person_id = _own_person(conn, user.id, person_id)
+    other = _own_person(conn, user.id, body.other)
+    if other != person_id:  # equal only after following old ids: they were merged since
+        people_mod.mark_distinct(conn, user.id, person_id, other)
     return {"ok": True}
 
 

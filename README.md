@@ -223,11 +223,12 @@ lat, lon, camera, tags` plus thumbnail links.
 | `POST /people/{id}/faces {face_ids}` | "Yes, this is them" or "this is actually them": the faces join the person for good |
 | `GET /people/{id}/candidates` | "Is this them?": unassigned faces that look like the person, with the feedback applied |
 | `GET /people/merge-suggestions`, `POST /people/{id}/distinct {other}` | "Are these the same person?" pairs; merge with `PATCH merge_into`, or mark them different (never asked again) |
+| Old person ids | A person deleted by a merge or a re-clustering (unnamed, faces moved to someone else) keeps working for 30 days: every `/people/{id}/...` call and `/albums/person:{id}/items` act on the person who now has those faces, and `PATCH` returns that person, so the app can see the id changed. A merge answered twice is a 200 with no change. Ids of deleted people are never given to new people |
 | `GET /faces/{id}/thumb` | Face crop |
 | `GET /stories?date=`, `GET /stories/{id}` | Stories as data: `{id, type, title, items: [{media_id, duration, caption}], cover}`. Types: on_this_day, trip, event, person, best_of, throwback, theme. Title and captions come from the curator when it has written them |
 | `GET /shuffle?scope=month\|year\|all&month=YYYY-MM&year=&limit=30&seed=` | `{scope, seed, total, items}`: a random mix of good photos (no screenshots, documents, blurry photos or near-identical shots). The same seed gives the same mix; without one each call is new |
 | `POST /stories/{id}/hide` | Dismiss a story, or with `{media_id}` one photo from all stories |
-| `POST /stories/{id}/render`, `GET /stories/{id}/video` | Optional 1080x1920 H.264 video |
+| `POST /stories/{id}/render`, `GET /stories/{id}/video` | Optional 1080x1920 H.264 video. The worker starts a request at once, however busy the Pi is, as its own low-priority process (one at a time; indexing goes on). Until it is ready the video answers 202 `{status: pending\|running, queued}` (`queued`: renders that start before it), 409 on error |
 | `GET /music/catalog` | Story music: `catalog.json` as the worker wrote it (`{updated, tracks: [{id, style, title, artist, license, license_url, source, seconds, bytes, added}]}`), `{"tracks": []}` before the first run. `Cache-Control: no-cache` |
 | `GET /music/{id}.mp3` | One clip, `audio/mpeg`. The id must match `^[a-z0-9]+-[0-9a-f]{8}$`; anything else, or a missing file, is 404 |
 | `GET /health` (no auth) | Database, Seafile, worker, queue, disk, CPU temperature |

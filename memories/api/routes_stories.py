@@ -6,13 +6,14 @@ import sqlite3
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from ..auth import CurrentUser, current_user, get_db
 from ..db import kv_get, kv_set, now, transaction
 from ..stories import builder
 from ..stories.builder import build_stories, needs_rebuild, story_json
+from ..stories.render import queued_ahead
 from ..timeline import media_by_ids
 
 router = APIRouter(tags=["stories"])
@@ -104,8 +105,12 @@ def video(story_id: str, user: CurrentUser = Depends(current_user), conn: sqlite
     r = conn.execute("SELECT * FROM story_renders WHERE story_id = ? AND user_id = ?", (story_id, user.id)).fetchone()
     if r is None:
         raise HTTPException(404, "not rendered; POST /render first")
+    if r["status"] == "error":
+        raise HTTPException(409, r["error"] or "error")
     if r["status"] != "done" or not r["path"]:
-        raise HTTPException(409 if r["status"] == "error" else 202, r["error"] or r["status"])
+        # Still waiting: "queued" is how many renders start before this one.
+        return JSONResponse({"status": r["status"], "queued": queued_ahead(conn, story_id), "detail": r["status"]},
+                            status_code=202)
     return FileResponse(r["path"], media_type="video/mp4", headers={"Cache-Control": "private, max-age=86400"})
 
 
