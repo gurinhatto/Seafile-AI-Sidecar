@@ -594,6 +594,8 @@ def stories_month_highlights(conn: sqlite3.Connection, user_id: int, d: date) ->
 SHUFFLE_SCOPES = ("month", "year", "all")
 SHUFFLE_SIZE = 15
 SHUFFLE_MIN_SHARPNESS = 40.0
+SHUFFLED = ", shuffled"                              # "December, shuffled", "2026, shuffled"
+SHUFFLE_ALL_TITLE = "A shuffle through your photos"  # titles tell the shuffles apart (story music)
 SHUFFLE_MIN_POOL = 20  # fewer photos than this and a shuffle is just "all of them" again
 
 
@@ -642,8 +644,8 @@ def stories_shuffle(conn: sqlite3.Connection, user_id: int, d: date) -> list[Sto
         items = shuffle(pool, random.Random(f"{user_id}:{d}:{scope}"), SHUFFLE_SIZE)
         if len(items) < SMALL_MIN_PHOTOS + 3:
             continue
-        title = {"month": f"{calendar.month_name[d.month]}, shuffled", "year": f"{d.year}, shuffled",
-                 "all": "A shuffle through your photos"}[scope]
+        title = {"month": f"{calendar.month_name[d.month]}{SHUFFLED}", "year": f"{d.year}{SHUFFLED}",
+                 "all": SHUFFLE_ALL_TITLE}[scope]
         return [Story("throwback" if scope == "all" else "best_of", f"shuffle:{scope}:{d.isoformat()}", title,
                       "A random mix", items, weight=0.6)]
     return []

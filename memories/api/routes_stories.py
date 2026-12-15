@@ -10,10 +10,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from ..auth import CurrentUser, current_user, get_db
+from ..config import get_settings
 from ..db import kv_get, kv_set, now, transaction
 from ..stories import builder
 from ..stories.builder import build_stories, needs_rebuild, story_json
-from ..stories.render import queued_ahead
+from ..music import catalog as music_catalog
+from ..stories.render import queued_ahead, valid_music
 from ..timeline import media_by_ids
 
 router = APIRouter(tags=["stories"])
@@ -85,18 +87,48 @@ def hide(story_id: str, body: HideBody | None = None, user: CurrentUser = Depend
     return {"ok": True}
 
 
+class RenderBody(BaseModel):
+    music: str | None = None  # the song heard in the story (a catalog id); left out: the server picks
+    redo: bool = False        # render a finished video again when the song changes or it was silent
+
+
+def _wants_redo(settings, row: sqlite3.Row, music: str | None) -> bool:
+    stored = row["music"]
+    if music:
+        return music != stored
+    return not stored and music_catalog.has_tracks(settings.music_dir)  # silent, and songs exist now
+
+
 @router.post("/stories/{story_id}/render", status_code=202)
-def render(story_id: str, user: CurrentUser = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+def render(story_id: str, body: RenderBody | None = None, user: CurrentUser = Depends(current_user),
+           conn: sqlite3.Connection = Depends(get_db)):
+    """Ask for the story as a video, with the song the person heard (or one the server
+    picks). A finished video is kept, unless redo asks for it with another song or it is silent."""
     _own_story(conn, user.id, story_id)
+    body = body or RenderBody()
+    settings = get_settings()
+    music = valid_music(settings, body.music)  # an unknown or malformed id is ignored
     t = now()
-    conn.execute(
-        """INSERT INTO story_renders (story_id, user_id, status, requested_at, updated_at) VALUES (?, ?, 'pending', ?, ?)
-           ON CONFLICT(story_id) DO UPDATE SET status = CASE WHEN story_renders.status IN ('done', 'running')
-             THEN story_renders.status ELSE 'pending' END, requested_at = excluded.requested_at""",
-        (story_id, user.id, t, t),
-    )
-    row = conn.execute("SELECT status FROM story_renders WHERE story_id = ?", (story_id,)).fetchone()
-    return {"status": row["status"], "video": f"/memories/v1/stories/{story_id}/video"}
+    with transaction(conn):
+        row = conn.execute("SELECT status, music FROM story_renders WHERE story_id = ?", (story_id,)).fetchone()
+        if row is None:
+            conn.execute(
+                """INSERT INTO story_renders (story_id, user_id, status, music, requested_at, updated_at)
+                   VALUES (?, ?, 'pending', ?, ?, ?)""",
+                (story_id, user.id, music, t, t),
+            )
+        elif row["status"] in ("pending", "error") or (
+                row["status"] == "done" and body.redo and _wants_redo(settings, row, music)):
+            # music NULL: the server picks one at render time. The old video stays on disk
+            # until the new one replaces it.
+            new_music = music if music or row["status"] == "done" else row["music"]
+            conn.execute(
+                """UPDATE story_renders SET status = 'pending', music = ?, error = NULL,
+                   requested_at = ?, updated_at = ? WHERE story_id = ?""",
+                (new_music, t, t, story_id),
+            )
+    row = conn.execute("SELECT status, music FROM story_renders WHERE story_id = ?", (story_id,)).fetchone()
+    return {"status": row["status"], "music": row["music"] or None, "video": f"/memories/v1/stories/{story_id}/video"}
 
 
 @router.get("/stories/{story_id}/video")

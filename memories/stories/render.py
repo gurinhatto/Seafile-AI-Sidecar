@@ -21,8 +21,39 @@ from PIL import Image, ImageFilter, ImageOps
 from ..config import Settings
 from ..db import now
 from ..indexer.thumbs import thumb_path
+from ..music import catalog as music_catalog
+from .builder import SHUFFLE_ALL_TITLE, SHUFFLED
 
 W, H, FPS = 1080, 1920, 30
+
+# Story type -> music style (the styles of memories.music.fetch, as the apps pick them).
+TYPE_STYLES = {
+    "on_this_day": "memory", "throwback": "memory", "trip": "journey", "event": "celebrate",
+    "person": "people", "best_of": "best", "theme": "calm",
+    "shuffle_month": "playful", "shuffle_year": "summer", "shuffle_all": "party",
+}
+MUSIC_VOLUME = 0.8
+
+
+def story_kind(story: sqlite3.Row) -> str:
+    """The story type, with the daily shuffles told apart by their (builder) title."""
+    title = story["title"] or ""
+    if title == SHUFFLE_ALL_TITLE:
+        return "shuffle_all"
+    if title.endswith(SHUFFLED):
+        return "shuffle_year" if title[: -len(SHUFFLED)].isdigit() else "shuffle_month"
+    return story["type"]
+
+
+def music_style(story: sqlite3.Row) -> str:
+    return TYPE_STYLES.get(story_kind(story), "calm")
+
+
+def valid_music(settings: Settings, track_id: str | None) -> str | None:
+    """A song id the app sent, if it is one of ours and on disk; else None (ignored)."""
+    if not track_id or not isinstance(track_id, str):
+        return None
+    return track_id if music_catalog.track_file(settings.music_dir, track_id) else None
 
 
 def _portrait_frame(src: Path, dest: Path) -> None:
@@ -38,7 +69,9 @@ def _portrait_frame(src: Path, dest: Path) -> None:
     bg.save(dest, "JPEG", quality=92)
 
 
-def render_story(conn: sqlite3.Connection, story: sqlite3.Row, settings: Settings) -> Path:
+def render_story(conn: sqlite3.Connection, story: sqlite3.Row, settings: Settings, music: str | None = None) -> Path:
+    """Write the story's video; with music (a track id), the song plays under it, looped if
+    the video is longer, faded in and out."""
     items = json.loads(story["items"])
     hidden = {r[0] for r in conn.execute("SELECT media_id FROM story_hidden_media WHERE user_id = ?", (story["user_id"],))}
     keys = {
@@ -54,22 +87,37 @@ def render_story(conn: sqlite3.Connection, story: sqlite3.Row, settings: Setting
     settings.stories_dir.mkdir(parents=True, exist_ok=True)
     out = settings.stories_dir / f"{story['id']}.mp4"
     vcodec = os.environ.get("FFMPEG_VCODEC", "libx264")
+    song = music_catalog.track_file(settings.music_dir, music) if music else None
     with tempfile.TemporaryDirectory() as td:
         args = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
         filters = []
+        total_frames = 0
         for n, item in enumerate(items):
             frame = Path(td) / f"{n:03d}.jpg"
             _portrait_frame(thumb_path(settings.thumbs_dir, keys[item["media_id"]], 1024), frame)
             args += ["-i", str(frame)]
             frames = max(1, int(item["duration"] * FPS))
+            total_frames += frames
             filters.append(
                 f"[{n}:v]scale={W * 2}:{H * 2},zoompan=z='min(zoom+0.0007,1.08)':"
                 f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS},setsar=1,format=yuv420p[v{n}]"
             )
-        concat = "".join(f"[v{n}]" for n in range(len(items))) + f"concat=n={len(items)}:v=1:a=0[out]"
-        args += ["-filter_complex", ";".join(filters + [concat]), "-map", "[out]", "-c:v", vcodec]
+        filters.append("".join(f"[v{n}]" for n in range(len(items))) + f"concat=n={len(items)}:v=1:a=0[out]")
+        maps = ["-map", "[out]"]
+        if song is not None:
+            # The song is input n (the slides are 0..n-1), looped when shorter than the video,
+            # cut to the video's length, faded in over 1 s and out over the last 2 s.
+            total = total_frames / FPS
+            args += ["-stream_loop", "-1", "-i", str(song)]
+            filters.append(
+                f"[{len(items)}:a]atrim=duration={total:.3f},asetpts=PTS-STARTPTS,afade=t=in:d=1,"
+                f"afade=t=out:st={max(0.0, total - 2):.3f}:d=2,volume={MUSIC_VOLUME}[aout]"
+            )
+            maps += ["-map", "[aout]", "-c:a", "aac", "-b:a", "128k", "-shortest"]
+        args += ["-filter_complex", ";".join(filters), *maps, "-c:v", vcodec]
         if vcodec == "libx264":
             args += ["-preset", "veryfast", "-crf", "23"]
+        # The finished video replaces the old one only when complete: the old one stays until then.
         tmp_out = out.with_suffix(".tmp.mp4")
         args += ["-pix_fmt", "yuv420p", "-movflags", "+faststart", str(tmp_out)]
         subprocess.run(["nice", "-n", "15", *args], check=True, timeout=3600, capture_output=True)
@@ -81,13 +129,17 @@ def run_render(conn: sqlite3.Connection, settings: Settings, story_id: str) -> s
     """Render one requested story video and record the result. Returns the final status."""
     conn.execute("UPDATE story_renders SET status = 'running', updated_at = ? WHERE story_id = ?", (now(), story_id))
     story = conn.execute("SELECT * FROM stories WHERE id = ?", (story_id,)).fetchone()
+    job = conn.execute("SELECT music FROM story_renders WHERE story_id = ?", (story_id,)).fetchone()
     try:
         if story is None:
             raise ValueError("story no longer exists")
-        path = render_story(conn, story, settings)
+        # The song the person heard in the story, else one of the story's style; "" = silent.
+        music = valid_music(settings, job["music"] if job else None) \
+            or music_catalog.pick(settings.music_dir, music_style(story)) or ""
+        path = render_story(conn, story, settings, music or None)
         conn.execute(
-            "UPDATE story_renders SET status = 'done', path = ?, error = NULL, updated_at = ? WHERE story_id = ?",
-            (str(path), now(), story_id),
+            "UPDATE story_renders SET status = 'done', path = ?, music = ?, error = NULL, updated_at = ? WHERE story_id = ?",
+            (str(path), music, now(), story_id),
         )
         return "done"
     except Exception as e:

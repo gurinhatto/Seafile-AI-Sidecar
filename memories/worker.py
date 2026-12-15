@@ -460,14 +460,15 @@ class Worker:
     def _render_finished(self, rc: int) -> None:
         sid, took = self.render_story, duration(time.monotonic() - self.render_started)
         self.render_proc, self.render_story = None, None
-        row = self.conn.execute("SELECT status, error FROM story_renders WHERE story_id = ?", (sid,)).fetchone()
+        row = self.conn.execute("SELECT status, error, music FROM story_renders WHERE story_id = ?", (sid,)).fetchone()
         status, error = (row["status"], row["error"]) if row else ("gone", "the request was removed")
         if status == "running":  # the process died before writing its result
             status, error = "error", f"render process ended with code {rc}"
             self.conn.execute("UPDATE story_renders SET status = 'error', error = ?, updated_at = ? WHERE story_id = ?",
                               (error, now(), sid))
         if status == "done":
-            log.info("story video %s: done in %s", sid, took)
+            log.info("story video %s: done in %s, %s", sid, took,
+                     f"song {row['music']}" if row["music"] else "no music (the music folder is empty)")
         else:
             log.warning("story video %s: failed after %s: %s", sid, took, error)
 

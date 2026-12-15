@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 from pathlib import Path
 from typing import Any
@@ -60,3 +61,18 @@ def rejected(music_dir: Path) -> set[str]:
 def summary(music_dir: Path) -> dict[str, Any]:
     c = load(music_dir)
     return {"tracks": len(c["tracks"]), "updated": c.get("updated")}
+
+
+def pick(music_dir: Path, style: str, rng: random.Random | None = None) -> str | None:
+    """A random track of this style that is on disk; any style when it has none; None when
+    the folder has no music at all."""
+    rng = rng or random.Random()
+    tracks = [t for t in load(music_dir)["tracks"] if isinstance(t, dict) and isinstance(t.get("id"), str)
+              and track_file(music_dir, t["id"])]
+    mine = [t for t in tracks if t.get("style") == style]
+    pool = mine or tracks
+    return rng.choice(pool)["id"] if pool else None
+
+
+def has_tracks(music_dir: Path) -> bool:
+    return pick(music_dir, "") is not None
