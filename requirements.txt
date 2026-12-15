@@ -1,13 +1,15 @@
-fastapi==0.115.6
+fastapi==0.168.1
 uvicorn[standard]==0.32.1
 httpx==0.28.1
-cryptography==44.0.0
-pillow==11.0.0
-pillow-heif==0.21.0
+cryptography==51.0.1
+pillow==13.0.0
+pillow-heif==1.9.0
 numpy==2.2.1
 opencv-python-headless==4.10.0.84
 onnxruntime==1.20.1
 tokenizers==0.21.0
 scikit-learn==1.6.0
 alembic==1.14.0
-pypdf==5.1.0
+pypdf==7.4.0
+# Not used directly: pulled in by tokenizers -> huggingface-hub. Pinned past known vulnerabilities.
+filelock==4.6.1

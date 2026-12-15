@@ -280,6 +280,40 @@ the catalog keeps the source link.
 - **Restarts**: jobs left running go back to pending; finished work never repeats.
 - Tokens and passwords are never logged; access logs are off.
 
+### Firewall
+
+`sudo ./scripts/firewall.sh` sets up UFW on the Pi: incoming traffic is refused except SSH
+from the home network, everything over Tailscale, and Seafile (Caddy, 80/443) for the
+group chosen with `--web`. It is safe to run again, and switching `--web` removes the
+old rules.
+
+| `--web` | Seafile and the apps reachable from |
+| --- | --- |
+| `lan` (default) | the home network and Tailscale |
+| `tailscale` | Tailscale only |
+| `public` | anywhere (when the router forwards 80/443) |
+
+Docker's published ports skip UFW's rules, so the `--web` choice is also written to the
+`DOCKER-USER` chain (a marked block at the end of `/etc/ufw/after.rules`), which Docker
+obeys. The memories containers publish no ports of their own: only Seafile's Caddy does.
+The script also installs fail2ban for SSH (an hour's ban after 5 failed logins; `--no-fail2ban`
+skips it). `--ssh-keys-only` turns off SSH passwords, but only once your user has a key in
+`~/.ssh/authorized_keys`. Try `--dry-run` first. After running it, log in from a second
+terminal before closing the first; if that fails, `sudo ufw disable`.
+
+### Known vulnerabilities
+
+`sudo ./scripts/security_check.sh` checks the host's packages and the image of every
+running container (Seafile, MariaDB, Caddy, Ollama, memories) with Trivy, which runs from
+its own image so nothing is installed on the Pi. It also runs pip-audit on the memories
+image. It exits 1 when something has a fix available, and prints the command that applies
+it. Findings with no fix released yet are counted but do not fail. Run it monthly, or
+after `docker compose pull`. Findings checked and found not to apply are listed, with the
+reason, in `.trivyignore.yaml`.
+
+The memories image is built on Debian 13 with `apt-get upgrade`, so a rebuild
+(`docker compose build --pull`) picks up every Debian security fix released so far.
+
 ## Phase 3 step 0: benchmark first
 
 ```bash

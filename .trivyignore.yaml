@@ -1,0 +1,9 @@
+# Findings Trivy reports for the memories image that do not apply. Used by
+# scripts/security_check.sh for memories* images only. Each entry says why; recheck on upgrades.
+vulnerabilities:
+  - id: CVE-2025-47273
+    purls:
+      - "pkg:pypi/setuptools@70.3.0"
+    statement: >-
+      Not installed. pip vendors pkg_resources from setuptools 70.3.0 and lists it in
+      pip/_vendor/bom.cdx.json; the flaw is in setuptools' package_index.py, which pip does not ship.
