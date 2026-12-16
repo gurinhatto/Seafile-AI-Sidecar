@@ -51,6 +51,12 @@ class Settings:
     secret_key: str | None = field(default_factory=lambda: _env("MEMORIES_SECRET_KEY"))
     token_cache_seconds: int = field(default_factory=lambda: _int("TOKEN_CACHE_SECONDS", 300))
     login_rate_per_minute: int = field(default_factory=lambda: _int("LOGIN_RATE_PER_MINUTE", 10))
+    # Seafile accounts that may open the admin page (/memories/admin). Empty: the page is off.
+    admin_emails: frozenset[str] = field(default_factory=lambda: frozenset(
+        e.strip().lower() for e in (_env("ADMIN_EMAILS", "") or "").split(",") if e.strip()))
+    # On the admin page, photos, captions, text in photos and stories of every user (1), or only
+    # the admin's own (0, default). Queues, counts and ids are shown for everyone either way.
+    admin_content_all: bool = field(default_factory=lambda: _bool("ADMIN_CONTENT_ALL", False))
 
     # Thumbnails: when set, the API answers thumbnail requests with an
     # X-Accel-Redirect header and the reverse proxy serves the file from disk.

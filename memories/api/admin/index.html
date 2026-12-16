@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>OrangeDrive admin</title>
+  <link rel="stylesheet" href="admin.css">
+  <script src="admin.js" defer></script>
+</head>
+<body>
+  <div id="login-screen" class="login-wrap" hidden>
+    <section class="login" aria-labelledby="login-title">
+      <div class="logo"><span class="mark" aria-hidden="true">O</span><span id="login-title">OrangeDrive <span class="sub">admin</span></span></div>
+      <p class="muted">Sign in with your Seafile account. Only the accounts in <code>ADMIN_EMAILS</code> can use this console.</p>
+      <form id="login-form" autocomplete="on">
+        <label class="field">Email or username <input name="username" autocomplete="username" required></label>
+        <label class="field">Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <label class="field" id="otp-row" hidden>Two-factor code <input name="otp" inputmode="numeric" autocomplete="one-time-code"></label>
+        <button type="submit" class="btn">Sign in</button>
+      </form>
+      <p id="login-error" class="error-text" role="alert"></p>
+    </section>
+  </div>
+
+  <div id="app" class="app" hidden>
+    <aside class="sidebar" aria-label="Menu">
+      <div class="logo"><span class="mark" aria-hidden="true">O</span>OrangeDrive <span class="sub">admin</span></div>
+      <nav class="nav" id="nav">
+        <div class="group">Monitoring</div>
+        <a href="#/dashboard" data-view="dashboard">Dashboard</a>
+        <a href="#/llm" data-view="llm">Model server</a>
+        <a href="#/api" data-view="api">API</a>
+        <div class="group">Queues</div>
+        <a href="#/worker" data-view="worker">Worker jobs <span class="count" id="count-worker"></span></a>
+        <a href="#/curator" data-view="curator">Curator jobs <span class="count" id="count-curator"></span></a>
+        <a href="#/videos" data-view="videos">Story videos <span class="count" id="count-videos"></span></a>
+        <div class="group">Content</div>
+        <a href="#/photos" data-view="photos">Photos and results</a>
+        <a href="#/stories" data-view="stories">Upcoming stories</a>
+        <div class="group">Administration</div>
+        <a href="#/tasks" data-view="tasks">Tasks</a>
+        <a href="#/users" data-view="users">Users</a>
+        <a href="#/settings" data-view="settings">Settings</a>
+      </nav>
+      <div class="who" id="who"></div>
+    </aside>
+    <div class="main">
+      <header class="page-head">
+        <h1 id="page-title">Dashboard</h1>
+        <div class="right">
+          <span id="updated" class="small"></span>
+          <label class="toggle small"><input type="checkbox" id="auto" checked> Auto refresh</label>
+          <button type="button" class="btn plain small" id="refresh">Refresh</button>
+          <button type="button" class="btn plain small" id="signout">Sign out</button>
+        </div>
+      </header>
+      <main class="view" id="view" tabindex="-1"></main>
+    </div>
+  </div>
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

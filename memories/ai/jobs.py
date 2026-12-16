@@ -111,7 +111,7 @@ def pick_job(conn: sqlite3.Connection, stages: list[str], allow_backfill: bool) 
     if not stages:
         return None
     marks = ",".join("?" * len(stages))
-    prio = "" if allow_backfill else "AND j.priority = 0"
+    prio = "" if allow_backfill else "AND j.priority <= 0"  # below 0: moved to the top on the admin page
     return conn.execute(
         f"""SELECT j.*, m.user_id, m.thumb_key FROM jobs j JOIN media m ON m.id = j.media_id
             WHERE j.status = 'pending' AND j.stage IN ({marks}) {prio}

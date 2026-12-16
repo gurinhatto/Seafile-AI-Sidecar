@@ -15,6 +15,7 @@ needing login and their work pauses until they sign in again.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
@@ -28,7 +29,7 @@ from .ai import people as people_mod
 from .ai.jobs import AIModels, ensure_jobs, is_idle, reset_running, run_one
 from .auth import forget_token
 from .config import get_settings
-from .db import connect, kv_get, kv_set, now
+from .db import connect, kv_get, kv_push, kv_set, now
 from .indexer.crawler import crawl_user, purge_missing
 from .indexer.geo import get_geocoder
 from .indexer.process import index_one
@@ -42,7 +43,8 @@ from .stories.render import next_pending
 PROGRESS_EVERY = 60          # seconds between "last minute: ..." lines
 QUIET_NOTE_EVERY = 600       # with work waiting but nothing done, say why at most this often
 STAGE_WORDS = {"embed": "tagged", "faces": "checked for faces", "aesthetic": "scored", "ocr": "read for text"}
-MUSIC_WINDOW_HOURS = 4  # the weekly music fetch starts only from NIGHTLY_HOUR to this many hours later
+MUSIC_WINDOW_HOURS = 4
+MINUTES_KEPT = 60  # the worker's last hour, minute by minute, for the admin page  # the weekly music fetch starts only from NIGHTLY_HOUR to this many hours later
 
 log = logging.getLogger("memories.worker")
 
@@ -311,6 +313,20 @@ class Worker:
             c[f"doc_{r['status']}"] = r["n"]
         return c
 
+    def record_minute(self, c: dict[str, int], delta) -> None:
+        """One entry a minute for the admin page's last hour (kv worker_minutes)."""
+        kv_push(self.conn, "worker_minutes", {
+            "at": now(),
+            "indexed": delta("media_indexed"),
+            "ai": {stage: delta(f"{stage}_done") for stage in STAGE_WORDS if delta(f"{stage}_done")},
+            "docs": delta("doc_done") + delta("doc_skipped"),
+            "failed": sum(delta(k) for k in c if k.endswith("_error")),
+            "waiting_index": c.get("media_new", 0),
+            "waiting_ai": sum(v for k, v in c.items() if k.split("_")[0] in STAGE_WORDS and k.endswith("_pending")),
+            "idle": is_idle(self.settings.idle_load_threshold),
+            "seafile_down": time.monotonic() < self.seafile_down_until,
+        }, keep=MINUTES_KEPT)
+
     def log_progress(self, force: bool = False) -> str | None:
         """Every minute, one line on what got done and what is waiting. Returns the line."""
         t = time.monotonic()
@@ -324,6 +340,11 @@ class Worker:
 
         def delta(key: str) -> int:
             return max(0, c.get(key, 0) - last.get(key, 0))
+
+        try:
+            self.record_minute(c, delta)
+        except Exception:
+            log.exception("could not record the minute for the admin page")
 
         done = []
         if delta("media_indexed"):
@@ -424,6 +445,61 @@ class Worker:
             except subprocess.TimeoutExpired:
                 self.music_proc.kill()
 
+    # -- tasks asked for on the admin page -------------------------------------------------
+
+    TASK_KINDS = ("crawl", "stories", "recluster", "backup", "music")
+
+    def admin_task_step(self) -> bool:
+        """Carry out the oldest task asked for on the admin page. Returns True when one ran."""
+        task = self.conn.execute("SELECT * FROM admin_tasks WHERE status = 'pending' ORDER BY id LIMIT 1").fetchone()
+        if task is None:
+            return False
+        self.conn.execute("UPDATE admin_tasks SET status = 'running', started_at = ? WHERE id = ?", (now(), task["id"]))
+        started = time.monotonic()
+        try:
+            result, status = self.run_admin_task(task), "done"
+        except Exception as e:
+            log.exception("admin task %s failed", task["kind"])
+            result, status = f"{type(e).__name__}: {e}"[:500], "error"
+        self.conn.execute("UPDATE admin_tasks SET status = ?, result = ?, finished_at = ? WHERE id = ?",
+                          (status, result, now(), task["id"]))
+        log.info("admin task %s%s: %s in %s: %s", task["kind"],
+                 f" for user {task['user_id']}" if task["user_id"] else "", status,
+                 duration(time.monotonic() - started), result)
+        return True
+
+    def run_admin_task(self, task) -> str:
+        kind, args = task["kind"], json.loads(task["args"] or "{}")
+        users = [task["user_id"]] if task["user_id"] else [r["id"] for r in self.conn.execute("SELECT id FROM users")]
+        if kind == "crawl":
+            for uid in users:
+                self.conn.execute(
+                    "INSERT INTO crawl_requests (user_id, requested_at) VALUES (?, ?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET requested_at = excluded.requested_at", (uid, now()))
+            return f"Seafile scan asked for {plural(len(users), 'user')}"
+        if kind == "stories":
+            days = max(1, min(14, int(args.get("days", 2))))
+            built = 0
+            for uid in users:
+                for k in range(days):
+                    d = date.today() + timedelta(days=k)
+                    built += len(build_stories(self.conn, uid, d))
+                    kv_set(self.conn, f"stories_built:{uid}:{d.isoformat()}", str(now()))
+            return f"{plural(built, 'story', 'stories')} built for {plural(days, 'day')}"
+        if kind == "recluster":
+            out = [people_mod.recluster(self.conn, uid, self.settings.face_assign_similarity) for uid in users]
+            return "; ".join(f"{o['faces']} faces in {o['clusters']} groups, {o['new_people']} new people" for o in out) or "no users"
+        if kind == "backup":
+            return f"written to {backup(self.settings).name}"
+        if kind == "music":
+            if self.music_proc is not None and self.music_proc.poll() is None:
+                return "already running"
+            catalog = music_catalog.load(self.settings.music_dir)
+            self.music_proc = subprocess.Popen(self.music_command(first_run=not catalog["tracks"]),
+                                               preexec_fn=lambda: os.nice(10))
+            return "music fetch started (it runs in the background; see the log)"
+        raise ValueError(f"unknown task {kind}")
+
     # -- story videos ---------------------------------------------------------------------
 
     def render_command(self, story_id: str) -> list[str]:
@@ -509,6 +585,10 @@ class Worker:
                 except Exception:
                     log.exception("tag counts failed")
                 tags_dirty, last_tags = False, time.monotonic()
+            try:
+                did = self.admin_task_step() or did
+            except Exception:
+                log.exception("admin task step failed")
             try:
                 self.render_step()  # not counted as work done: the other steps keep their pace
             except Exception:

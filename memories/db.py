@@ -7,6 +7,7 @@ on user_id.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -77,6 +78,19 @@ def kv_set(conn: sqlite3.Connection, key: str, value: str) -> None:
         "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (key, value),
     )
+
+
+def kv_history(conn: sqlite3.Connection, key: str) -> list:
+    """A short list kept in kv (newest last), e.g. the worker's last hour for the admin page."""
+    try:
+        value = json.loads(kv_get(conn, key) or "[]")
+    except ValueError:
+        return []
+    return value if isinstance(value, list) else []
+
+
+def kv_push(conn: sqlite3.Connection, key: str, entry: dict, keep: int) -> None:
+    kv_set(conn, key, json.dumps((kv_history(conn, key) + [entry])[-keep:]))
 
 
 def now() -> int:

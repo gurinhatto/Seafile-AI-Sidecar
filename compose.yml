@@ -37,6 +37,7 @@ services:
     command: ["api"]
     environment:
       AI_THREADS: "2"
+      LLM_URL: "http://llm:11434"   # only read by the admin page (model server status)
     labels:
       # Must be exactly the same site address as the `caddy:` label on the
       # seafile service in seafile-server.yml, so Caddy merges the two.

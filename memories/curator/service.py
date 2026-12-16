@@ -31,7 +31,7 @@ import time
 from datetime import datetime
 
 from ..config import Settings, get_settings
-from ..db import connect, kv_set, now
+from ..db import connect, kv_get, kv_push, kv_set, now
 from ..logs import duration, n
 from . import guard, queue
 from .llm import LlmBadAnswer, LlmClient, LlmUnavailable
@@ -42,6 +42,7 @@ log = logging.getLogger("memories.curator")
 PLAN_EVERY = 3600
 IDLE_SLEEP = 300
 IDLE_CHECK = 60  # outside the window: how often to look whether the Pi is idle
+RECENT_KEPT = 40  # finished jobs kept for the admin page
 
 
 KIND_PLURAL = {"caption": "captions", "story": "story titles", "person": "album titles"}
@@ -93,6 +94,16 @@ class Curator:
             log.info("now %s%s", state, f": {reason}" if reason else "")
             self._state = state
 
+    def remember(self, job, seconds: float, error: str | None) -> None:
+        """The last jobs, with how long each took, for the admin page (kv curator_recent)."""
+        try:
+            kv_push(self.conn, "curator_recent", {
+                "at": now(), "kind": job["kind"], "job": describe_job(job), "seconds": round(seconds, 1),
+                "ok": error is None, "error": error, "mode": self.mode.name if self.mode else None,
+            }, keep=RECENT_KEPT)
+        except Exception:
+            log.exception("could not record the job for the admin page")
+
     def sleep(self, seconds: float) -> None:
         end = time.monotonic() + seconds
         while not self.stop and time.monotonic() < end:
@@ -117,6 +128,7 @@ class Curator:
             status = "error" if attempts >= self.settings.max_job_attempts else "pending"
             log.warning("%s failed (attempt %d of %d): %s", describe_job(job), attempts,
                         self.settings.max_job_attempts, e)
+            self.remember(job, time.monotonic() - started, f"{type(e).__name__}: {e}"[:200])
             self.conn.execute(
                 "UPDATE llm_jobs SET status = ?, attempts = ?, error = ?, updated_at = ? WHERE id = ?",
                 (status, attempts, f"{type(e).__name__}: {e}"[:500], now(), job["id"]),
@@ -125,6 +137,7 @@ class Curator:
         self.conn.execute("UPDATE llm_jobs SET status = 'done', error = NULL, updated_at = ? WHERE id = ?",
                           (now(), job["id"]))
         self.done_since_start += 1
+        self.remember(job, time.monotonic() - started, None)
         left = self.conn.execute("SELECT COUNT(*) FROM llm_jobs WHERE kind = ? AND status = 'pending'",
                                  (job["kind"],)).fetchone()[0]
         log.info("%s done in %s | %s %s left", describe_job(job), duration(time.monotonic() - started), n(left),
@@ -228,12 +241,16 @@ class Curator:
                 return max(1.0, min(until, float(IDLE_CHECK), s.llm_idle_after - idle_for))
         mode = self.mode
         llm.threads = mode.threads
-        if time.monotonic() - self.last_plan > PLAN_EVERY or self.last_plan == 0:
+        plan_asked = kv_get(self.conn, "curator_plan_now")  # "Plan now" on the admin page
+        if plan_asked or time.monotonic() - self.last_plan > PLAN_EVERY or self.last_plan == 0:
+            if plan_asked:
+                self.conn.execute("DELETE FROM kv WHERE key = 'curator_plan_now'")
             planned = queue.plan(self.conn, s)
             added = ", ".join(f"{n(v)} {KIND_PLURAL.get(k, k)}" for k, v in planned.items() if v)
             log.info("added to the queue: %s", added or "nothing new")
             self.last_plan = time.monotonic()
         batch = queue.pick(self.conn, s, mode.batch_size)
+        kv_set(self.conn, "curator_batch", json.dumps({"at": now(), "mode": mode.name, "ids": [j["id"] for j in batch]}))
         if not batch:
             self.set_state("idle", "nothing to do")
             return float(IDLE_SLEEP)

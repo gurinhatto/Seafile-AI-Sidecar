@@ -33,6 +33,7 @@ Phone app --HTTPS--> Seafile's Caddy (seafile-caddy)
 | `memories/worker.py` | Background loop: crawl, index, AI, nightly tasks, renders |
 | `memories/curator/` | Optional language-model service: its queue, guard (window, CPU, memory, heat) and tasks |
 | `memories/ops.py` | `/health`, backups, alerts |
+| `memories/admin.py`, `admin_actions.py`, `api/routes_admin.py`, `api/admin/` | The admin console: monitoring, queues, photos, stories, tasks |
 | `migrations/` | Alembic migrations (the schema) |
 | `compose.yml`, `Dockerfile` | Deployment next to Seafile 12 Docker (reuses its Caddy) |
 | `deploy/Caddyfile` | Only for a hand-written Caddyfile setup instead of Seafile's caddy-docker-proxy |
@@ -265,6 +266,37 @@ docker compose exec worker python -m memories.music.fetch --dir /opt/memories/da
 
 Credit: CC BY needs it. The apps show "title · artist · licence" while a song plays, and
 the catalog keeps the source link.
+
+## Admin console
+
+`https://<your server>/memories/admin/` is a web console for everything the backend does.
+It is off until you name the admin accounts in `.env`:
+
+```
+ADMIN_EMAILS=you@example.com        # comma-separated Seafile accounts; empty = the console is off (404)
+ADMIN_CONTENT_ALL=0                 # 1 = admins also see other users' photos, captions and stories
+```
+
+Sign in with the Seafile account (two-factor codes work). The token stays in that browser
+tab only. The page loads nothing from outside, allows no inline code (strict CSP), and
+cannot be framed.
+
+| Page | What you can do |
+| --- | --- |
+| Dashboard | Health of the worker, curator, model server, API and Seafile; CPU, memory, heat, disks; items per minute; latest failures |
+| Worker jobs | Filter by state, step, user or photo; move jobs to the top or bottom, retry, skip |
+| Curator jobs | The batch in progress; plan now; move, set priority (0 to 3), retry, skip. Changes apply from the next batch |
+| Story videos | The video queue; retry failed videos, cancel waiting ones |
+| Photos and results | Every photo with its caption, tags and people; open one to see face boxes, CLIP tags, OCR text, the caption with added and rejected tags, its jobs, and run any step again |
+| Upcoming stories | The stories for today and the coming days; hide or show, ask for a new title, rebuild |
+| Tasks | Ask the worker to look for new files, rebuild stories, regroup faces, back up, or fetch music now |
+| Model server, API, Users | Models in memory and installed, curator pace; API calls, routes and problems; users and their sign-in state |
+| Settings | The settings the API sees; secrets show only whether they are set |
+
+Queues show every user's jobs (ids and states). Photos, names, captions, text and stories
+show only the admin's own account unless `ADMIN_CONTENT_ALL=1`. Running jobs are never
+changed. Running faces again on a photo forgets the people fixes made on it; the page warns
+first. Every action is logged with the admin's user id.
 
 ## Operations (Phase 6)
 
