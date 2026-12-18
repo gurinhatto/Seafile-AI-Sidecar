@@ -146,6 +146,15 @@ class LlmClient:
             raise LlmUnavailable(f"pull interrupted: {type(e).__name__}: {e}") from None
         raise LlmBadAnswer("pull ended without success")
 
+    def unload(self) -> bool:
+        """Ask Ollama to drop LLM_MODEL from memory now (keep_alive 0). False on other servers
+        or when it cannot be reached; it is only a courtesy, the next question loads it again."""
+        try:
+            r = self.http.post("/api/generate", json={"model": self.settings.llm_model, "keep_alive": 0}, timeout=60)
+        except httpx.TransportError:
+            return False
+        return r.status_code < 400
+
     def ask_json(self, system: str, prompt: str, images: list[Image.Image] | None = None,
                  temperature: float = 0.2, max_tokens: int = 400, schema: dict | None = None) -> dict:
         """schema (Ollama): a JSON schema the answer is forced to follow, e.g. labels from a fixed

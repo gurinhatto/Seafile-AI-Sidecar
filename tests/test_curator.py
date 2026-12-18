@@ -65,6 +65,7 @@ class FakeQwen:
         self.installed = ["qwen3-vl:4b"]
         self.pulls: list[str] = []
         self.pull_ok = True
+        self.unloads: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if self.down:
@@ -80,6 +81,11 @@ class FakeQwen:
                      {"status": "success"}] if self.pull_ok else [{"error": "no space left on device"}]
             self.installed += [self.pulls[-1]] if self.pull_ok else []
             return httpx.Response(200, content="\n".join(json.dumps(x) for x in lines).encode())
+        if request.url.path == "/api/generate":
+            body = json.loads(request.content)
+            assert body.get("keep_alive") == 0
+            self.unloads.append(body["model"])
+            return httpx.Response(200, json={"done": True, "done_reason": "unload"})
         assert request.url.path in ("/v1/chat/completions", "/api/chat")
         native = request.url.path == "/api/chat"
         body = json.loads(request.content)
@@ -521,3 +527,53 @@ def test_prompts_use_mozambican_seasons(client, seafile, conn, env, qwen, monkey
     assert prompts and all("The family lives in Mozambique" in p for p in prompts)
     assert all("July is the cool dry season" in p for p in prompts if "slideshow" in p or "This photo" in p)
     assert any("slideshow" in p for p in prompts) and any("This photo" in p for p in prompts)
+
+
+def test_paused_from_the_admin_page_it_unloads_the_model_and_waits(client, seafile, conn, env, qwen, monkeypatch):
+    from memories import admin_actions as acts
+    from memories.curator import service
+
+    _library(client, seafile, conn, env)
+    monkeypatch.setattr(guard, "busy_reason", lambda settings, cpu=None, max_cpu=None: None)
+    cur = Curator()
+    cur.conn = conn
+    cl = llm_mod.LlmClient(cur.settings)
+
+    acts.pause_curator(conn, 1)
+    assert cur.step(cl) == service.PAUSE_CHECK and qwen.calls == []
+    assert qwen.unloads == [cur.settings.llm_model]
+    state = json.loads(conn.execute("SELECT value FROM kv WHERE key = 'curator_state'").fetchone()[0])
+    assert state["state"] == "paused" and "admin page" in state["reason"]
+    cur.step(cl)
+    assert len(qwen.unloads) == 1          # unloaded once per pause
+
+    acts.resume_curator(conn, 1)
+    cur.step(cl)
+    assert qwen.calls                       # working again
+
+    # A pause for some hours ends by itself.
+    acts.pause_curator(conn, 1, hours=2)
+    calls = len(qwen.calls)
+    assert cur.step(cl) == service.PAUSE_CHECK and len(qwen.calls) == calls
+    conn.execute("UPDATE kv SET value = json_set(value, '$.until', 1) WHERE key = ?", (service.PAUSE_KEY,))
+    assert service.paused(conn) is None and conn.execute("SELECT 1 FROM kv WHERE key = ?", (service.PAUSE_KEY,)).fetchone() is None
+    with pytest.raises(acts.Invalid):
+        acts.pause_curator(conn, 1, hours=0)
+
+
+def test_a_pause_wakes_a_sleeping_curator(conn, env, monkeypatch):
+    from memories import admin_actions as acts
+
+    cur = Curator()
+    cur.conn = conn
+    clock = [0.0]
+    monkeypatch.setattr("memories.curator.service.time.monotonic", lambda: clock[0])
+
+    def tick(_s):
+        clock[0] += 1.0
+        if clock[0] == 3.0:
+            acts.pause_curator(conn, 1)
+
+    monkeypatch.setattr("memories.curator.service.time.sleep", tick)
+    cur.sleep(600)
+    assert clock[0] <= 10                   # woke within one check, not after 10 minutes

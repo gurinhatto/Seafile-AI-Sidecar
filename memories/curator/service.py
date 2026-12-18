@@ -1,6 +1,9 @@
 """The curator service: small batches, at night, and by day only while the Pi is idle.
 
 Loop:
+0. Paused from the admin page (kv 'curator_paused', optionally until a time): it does
+   nothing and asks Ollama to unload the model, so its memory is free; the job already
+   running finishes first.
 1. Outside LLM_WINDOW, with LLM_IDLE on (the default), it works at a lower priority than at
    night: only once the board has stayed under LLM_IDLE_MAX_CPU (25%) for LLM_IDLE_AFTER
    (10 minutes), LLM_IDLE_BATCH_SIZE jobs (1) at a time, LLM_IDLE_BATCH_PAUSE (3 minutes)
@@ -62,6 +65,25 @@ def describe_job(job) -> str:
 
 
 
+PAUSE_KEY = "curator_paused"   # set from the admin page: {"at", "by", "until"}
+PAUSE_CHECK = 30                # while paused: how often to look whether it was resumed
+
+
+def paused(conn) -> dict | None:
+    """The admin's pause, or None. A pause whose 'until' has passed is over (and removed)."""
+    raw = kv_get(conn, PAUSE_KEY)
+    if not raw:
+        return None
+    try:
+        p = json.loads(raw)
+    except ValueError:
+        p = {}
+    if p.get("until") and p["until"] <= now():
+        conn.execute("DELETE FROM kv WHERE key = ?", (PAUSE_KEY,))
+        return None
+    return p
+
+
 def importing(conn) -> str | None:
     """A OneDrive import under way (a paused one does not count): Seafile needs the CPU and the disk."""
     try:
@@ -88,6 +110,7 @@ class Curator:
         self.done_since_start = 0
         self.model_ready = False
         self.idle_since: float | None = None  # clock() when the board was first seen idle
+        self.unloaded = False                 # the model was unloaded for the current pause
         self.clock = time.monotonic
         self.now = datetime.now  # wall clock, for the window (replaceable in tests)
         self.mode: Mode | None = None
@@ -115,9 +138,16 @@ class Curator:
             log.exception("could not record the job for the admin page")
 
     def sleep(self, seconds: float) -> None:
+        """Sleep, waking early when the admin pauses or resumes the curator."""
         end = time.monotonic() + seconds
+        was = kv_get(self.conn, PAUSE_KEY)
+        look = time.monotonic() + 5
         while not self.stop and time.monotonic() < end:
             time.sleep(min(1.0, max(0.0, end - time.monotonic())))
+            if time.monotonic() >= look:
+                look = time.monotonic() + 5
+                if kv_get(self.conn, PAUSE_KEY) != was:
+                    return
 
     # -- one job ------------------------------------------------------------------------
 
@@ -223,6 +253,17 @@ class Curator:
         """Do what is due now. Returns how long to sleep before the next step."""
         s = self.settings
         at = at or self.now()
+        pause = paused(self.conn)
+        if pause:
+            if not self.unloaded:
+                self.unloaded = True
+                if llm.unload():
+                    log.info("paused from the admin page: the model is unloaded from memory")
+            until = pause.get("until")
+            self.mode = None
+            self.set_state("paused", "from the admin page" + (f" until {datetime.fromtimestamp(until):%a %H:%M}" if until else ""))
+            return float(PAUSE_CHECK)
+        self.unloaded = False
         if not self.model_ready:
             wait = self.ensure_model(llm)
             if wait is not None:
@@ -272,6 +313,8 @@ class Curator:
         for i, job in enumerate(batch):
             if self.stop:
                 break
+            if i and paused(self.conn):
+                return 0.0  # paused from the admin page: the next step says so
             if i:  # the first job was just checked
                 if guard.in_window(self.window, self.now()) != (mode.name == "night"):
                     break  # the window opened or closed: the next step picks the mode

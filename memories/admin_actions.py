@@ -224,6 +224,26 @@ def curator_job_action(conn: sqlite3.Connection, action: str, ids: list[int], ad
     return n
 
 
+def pause_curator(conn: sqlite3.Connection, admin_id: int, hours: float | None = None) -> dict[str, Any]:
+    """Pause the curator (and unload its model), for some hours or until resumed."""
+    from .curator.service import PAUSE_KEY
+
+    if hours is not None and not (0 < hours <= 24 * 30):
+        raise Invalid("hours must be between 0 and 720")
+    t = now()
+    p = {"at": t, "by": admin_id, "until": t + int(hours * 3600) if hours else None}
+    kv_set(conn, PAUSE_KEY, json.dumps(p))
+    log.info("admin (user %s): paused the curator%s", admin_id, f" for {hours:g} h" if hours else "")
+    return p
+
+
+def resume_curator(conn: sqlite3.Connection, admin_id: int) -> None:
+    from .curator.service import PAUSE_KEY
+
+    conn.execute("DELETE FROM kv WHERE key = ?", (PAUSE_KEY,))
+    log.info("admin (user %s): resumed the curator", admin_id)
+
+
 def plan_now(conn: sqlite3.Connection, admin_id: int) -> None:
     kv_set(conn, "curator_plan_now", str(now()))
     log.info("admin (user %s): asked the curator to plan its work now", admin_id)

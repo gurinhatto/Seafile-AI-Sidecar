@@ -329,6 +329,7 @@ function workerLevel(w) {
 }
 function curatorLevel(c) {
   if (!c.enabled) return ["neutral", "off"];
+  if (c.paused) return ["warning", c.paused.until ? `paused until ${when(c.paused.until)}` : "paused"];
   if (!c.state) return ["warning", "not running"];
   if (c.state_age_seconds > 1800) return ["warning", `no news for ${dur(c.state_age_seconds)}`];
   const st = c.state.state || "";
@@ -584,8 +585,28 @@ function curatorSummary(c) {
       ["Done in the last 24 h", num(c.done_last_24h)],
       ["At that pace", pending ? (c.done_last_24h ? `about ${dur((pending / c.done_last_24h) * 86400)} for the ${num(pending)} waiting` : "no jobs done in the last 24 h") : "nothing waiting"],
     ]),
+    curatorSwitch(c),
     el("h3", { text: "Queues" }), curatorQueueTable(c),
   ];
+}
+
+// Pause or resume the curator: it stops before its next job and the model leaves memory.
+const PAUSE_FOR = [["", "until I resume it"], ["1", "for 1 hour"], ["3", "for 3 hours"], ["8", "for 8 hours"],
+  ["24", "for 24 hours"], ["168", "for a week"]];
+function curatorSwitch(c) {
+  if (c.paused) {
+    return el("div", { class: "mass flat" },
+      el("span", { class: "muted small", text: `Paused ${when(c.paused.at)}${c.paused.until ? `, until ${when(c.paused.until)}` : ", until resumed"}.` }),
+      button("Resume curator", "", () => act("The curator goes back to work within a few seconds (the model loads again first)",
+        () => api("/admin/curator/resume", { body: {} }))));
+  }
+  const how = select("hours", PAUSE_FOR, "");
+  return el("div", { class: "mass flat" },
+    button("Pause curator", "warning", () => act(
+      (r) => r.paused.until ? `Paused until ${when(r.paused.until)}` : "Paused until you resume it",
+      () => api("/admin/curator/pause", { body: { hours: how.value ? Number(how.value) : null } }),
+      "Pause the curator? A job already running finishes first, then the model is unloaded from memory.")),
+    how);
 }
 
 function failures(w, c) {
@@ -643,6 +664,7 @@ VIEWS.curator = {
     const b = d.batch_detail || { jobs: [] };
     const batchPanel = panel("Batch in progress", flush(
       body(kv([
+        ["Curator", d.paused ? pill(...curatorLevel({ enabled: true, paused: d.paused })) : "working on its schedule"],
         ["Picked", b.at ? `${when(b.at)} (${sinceTs(b.at)})` : "no batch yet"],
         ["Mode", b.mode || "–"],
         ["Model version", d.model_version],
@@ -651,6 +673,7 @@ VIEWS.curator = {
         b.jobs.map((j) => [j.id, j.job, j.status === "gone" ? pill("neutral", "removed") : statePill(j.status),
           j.running_seconds !== null && j.running_seconds !== undefined ? dur(j.running_seconds) : "", j.error || ""]),
         "The curator has not picked a batch yet."),
+      body(curatorSwitch(d)),
     ), button("Plan now", "info small", () => act("The curator plans its work at its next step", () => api("/admin/curator/plan", { body: {} }))));
 
     const prioritySel = select("priority", Object.entries(d.priorities).filter(([k]) => k !== "-1").map(([k, l]) => [k, `${k}: ${l}`]), "0");

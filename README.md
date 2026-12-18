@@ -295,7 +295,7 @@ cannot be framed.
 | --- | --- |
 | Dashboard | Health of the worker, curator, model server, API and Seafile; CPU, memory, heat, disks; items per minute; latest failures |
 | Worker jobs | Filter by state, step, user or photo; move jobs to the top or bottom, retry, skip |
-| Curator jobs | The batch in progress; plan now; move, set priority (0 to 3), retry, skip. Changes apply from the next batch |
+| Curator jobs | The batch in progress; plan now; **pause** (until resumed, or for 1 hour to a week) and **resume**; move, set priority (0 to 3), retry, skip. Changes apply from the next batch. Pausing lets a running job finish, then asks Ollama to unload the model so its memory is free; the containers keep running |
 | Story videos | The video queue; retry failed videos, cancel waiting ones |
 | Photos and results | Every photo with its caption, tags and people; open one to see face boxes, CLIP tags, OCR text, the caption with added and rejected tags, its jobs, and run any step again |
 | Upcoming stories | The stories for today and the coming days; hide or show, ask for a new title, rebuild |

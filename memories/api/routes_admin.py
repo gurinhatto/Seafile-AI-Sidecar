@@ -141,14 +141,32 @@ def worker_jobs_action(body: Selection, user: CurrentUser = Depends(admin_user),
 def curator_jobs(status: str = "pending", kind: str | None = None, user_id: int | None = None,
                  limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
                  user: CurrentUser = Depends(admin_user), conn: sqlite3.Connection = Depends(get_db)):
+    from ..curator.service import paused
+
     return acts.curator_jobs(conn, get_settings(), _allowed(user), status, kind, user_id, limit, offset) | {
-        "batch_detail": acts.curator_batch(conn)}
+        "batch_detail": acts.curator_batch(conn), "paused": paused(conn)}
 
 
 @router.post("/admin/jobs/curator")
 def curator_jobs_action(body: Selection, user: CurrentUser = Depends(admin_user), conn: sqlite3.Connection = Depends(get_db)):
     with _answers():
         return {"changed": acts.curator_job_action(conn, body.action, body.ids, user.id, body.priority)}
+
+
+class PauseBody(BaseModel):
+    hours: float | None = None    # None: until resumed
+
+
+@router.post("/admin/curator/pause")
+def curator_pause(body: PauseBody, user: CurrentUser = Depends(admin_user), conn: sqlite3.Connection = Depends(get_db)):
+    with _answers():
+        return {"paused": acts.pause_curator(conn, user.id, body.hours)}
+
+
+@router.post("/admin/curator/resume")
+def curator_resume(user: CurrentUser = Depends(admin_user), conn: sqlite3.Connection = Depends(get_db)):
+    acts.resume_curator(conn, user.id)
+    return {"paused": None}
 
 
 @router.post("/admin/curator/plan")

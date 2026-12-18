@@ -348,3 +348,15 @@ def test_settings_hide_secrets(admin_env, client, seafile):
     s = {x["name"]: x["value"] for x in client.get("/memories/v1/admin/settings", headers=h).json()["settings"]}
     assert s["secret_key"] == "(set)" and s["admin_emails"] == ["ana@example.com", "boss@example.com"]
     assert "Fernet" not in json.dumps(s)
+
+
+def test_curator_can_be_paused_and_resumed_from_the_page(admin_env, client, seafile, conn):
+    h, _ = _login(client, seafile, "ana", "ana@example.com")
+    r = client.post("/memories/v1/admin/curator/pause", headers=h, json={"hours": 3})
+    assert r.status_code == 200 and r.json()["paused"]["until"] > r.json()["paused"]["at"]
+    assert client.get("/memories/v1/admin/status", headers=h).json()["curator"]["paused"]["until"]
+    assert client.get("/memories/v1/admin/jobs/curator", headers=h).json()["paused"]
+    assert client.post("/memories/v1/admin/curator/pause", headers=h, json={"hours": -1}).status_code == 400
+    assert client.post("/memories/v1/admin/curator/pause", headers=h, json={}).json()["paused"]["until"] is None
+    assert client.post("/memories/v1/admin/curator/resume", headers=h, json={}).json() == {"paused": None}
+    assert client.get("/memories/v1/admin/status", headers=h).json()["curator"]["paused"] is None

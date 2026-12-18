@@ -140,8 +140,11 @@ def curator(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
         """SELECT kind, target, attempts, error, updated_at FROM llm_jobs
            WHERE status = 'error' ORDER BY updated_at DESC LIMIT ?""", (ERRORS_SHOWN,))]
     day_ago = now() - 86400
+    from .curator.service import paused
+
     return {
         "enabled": bool(settings.llm_url),
+        "paused": paused(conn),
         "state": state,
         "state_age_seconds": now() - state["at"] if state and state.get("at") else None,
         "model": settings.llm_model,
