@@ -149,6 +149,8 @@ class Settings:
     llm_idle_threads: int = field(default_factory=lambda: _int("LLM_IDLE_THREADS", 0))  # 0: same as LLM_THREADS
     llm_auto_pull: bool = field(default_factory=lambda: _bool("LLM_AUTO_PULL", True))  # Ollama: download LLM_MODEL if missing
     llm_language: str = field(default_factory=lambda: _env("LLM_LANGUAGE", "English") or "English")
+    # Where the family lives: the curator writes seasons and weather by its calendar. Empty: not said.
+    llm_home: str = field(default_factory=lambda: _env("LLM_HOME", "Mozambique") or "")
 
     @property
     def llm_version(self) -> str:

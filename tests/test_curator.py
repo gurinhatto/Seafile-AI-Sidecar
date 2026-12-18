@@ -485,3 +485,39 @@ def test_rests_while_a_onedrive_import_runs(client, seafile, conn, env, qwen, mo
     cur.step(cl)                                                       # LLM_WAIT_FOR_IMPORT=0: it does not rest
     state = json.loads(conn.execute("SELECT value FROM kv WHERE key = 'curator_state'").fetchone()[0])
     assert state["state"] != "hibernating"
+
+
+def test_prompts_use_mozambican_seasons(client, seafile, conn, env, qwen, monkeypatch):
+    from memories.curator import region
+
+    s = Curator().settings
+    assert s.llm_home == "Mozambique"
+    assert "hot rainy season" in region.season(s, "2024-12-25T10:00:00", ["Maputo, Mozambique"])
+    assert "Christmas" in region.season(s, "2024-12-25T10:00:00", [None])
+    assert "cool dry season" in region.season(s, "2024-07-02T10:00:00", ["Inhambane, Mozambique"])
+    abroad = region.season(s, "2024-12-25T10:00:00", ["Lisbon, Portugal", "Maputo, Mozambique"])
+    assert "abroad (Portugal)" in abroad and "hot rainy" not in abroad
+    assert "no winter in December" in region.context(s)
+    other = dataclasses.replace(s, llm_home="Kenya")
+    assert "Kenya" in region.context(other) and region.season(other, "2024-12-25T10:00:00", [None]) == ""
+    none = dataclasses.replace(s, llm_home="")
+    assert region.context(none) == "" and region.season(none, "2024-12-25T10:00:00", [None]) == ""
+
+    # The fixture's photos are from Inhambane in July: every prompt says so.
+    _library(client, seafile, conn, env)
+    monkeypatch.setattr(guard, "busy_reason", lambda settings, cpu=None, max_cpu=None: None)
+    cur = Curator()
+    cur.conn = conn
+    cur.window = guard.parse_window("always")
+    cl = llm_mod.LlmClient(cur.settings)
+    for _ in range(5):
+        cur.step(cl)
+
+    def text(call):
+        c = call["messages"][1]["content"]
+        return c if isinstance(c, str) else " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+
+    prompts = [text(c) for c in qwen.calls]
+    assert prompts and all("The family lives in Mozambique" in p for p in prompts)
+    assert all("July is the cool dry season" in p for p in prompts if "slideshow" in p or "This photo" in p)
+    assert any("slideshow" in p for p in prompts) and any("This photo" in p for p in prompts)

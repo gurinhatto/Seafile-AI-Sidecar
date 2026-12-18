@@ -155,6 +155,14 @@ What it does, in this order:
    Until you name them, the curator suggests an album title (never a name) and the
    app asks "Who is this?" (`ask_name`).
 
+Seasons and weather follow `LLM_HOME` (Mozambique): every prompt says the hot rainy
+season (summer) runs November to March and the cool dry season (a mild winter, no snow)
+May to August, and names the season of the photos' month ("In Mozambique, December is
+the hot rainy season: Christmas, New Year and the long school holidays in the heat").
+Photos whose place is in another country get that country's season instead. Captions
+mention weather only when the photo shows it. Language: `LLM_LANGUAGE` (English, or
+e.g. Portuguese).
+
 When it runs: inside `LLM_WINDOW` (01:00-06:30), batches of `LLM_BATCH_SIZE` (4) with
 `LLM_BATCH_PAUSE` (20 s) between them. Before every job it measures the whole board; at
 `LLM_MAX_CPU` (80%), under `LLM_MIN_FREE_MB` free memory, or at `LLM_MAX_TEMP_C`, it

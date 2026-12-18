@@ -27,6 +27,7 @@ from ..indexer.thumbs import thumb_path
 from ..stories.builder import story_basis
 from ..taglist import label_text
 from ..timeline import TAG_MIN_SCORE
+from . import region
 from .llm import LlmBadAnswer, LlmClient
 
 SYSTEM = (
@@ -69,10 +70,13 @@ def caption(conn: sqlite3.Connection, llm: LlmClient, settings: Settings, job: s
     vocab = captions.vocabulary()
     where = f" in {_city(m['place'])}" if m["place"] else ""
     prompt = (
-        f"This photo was taken {_when(m['taken_local'])}{where}.\n"
+        region.context(settings)
+        + f"This photo was taken {_when(m['taken_local'])}{where}.\n"
+        + region.season(settings, m["taken_local"], [m["place"]])
         + (f"A fast classifier guessed these labels: {', '.join(clip)}.\n" if clip else "")
         + "Return compact JSON on one line with these keys:\n"
-        f'"caption": one plain sentence in {settings.llm_language}, at most 20 words, saying what is in the photo.\n'
+        f'"caption": one plain sentence in {settings.llm_language}, at most 20 words, saying what is in the photo; '
+        "mention the weather or season only if the photo shows it.\n"
         f'"tags": at most {captions.MAX_TAGS} labels that clearly fit the photo, chosen ONLY from this list: '
         f'{", ".join(vocab)}.\n'
         + ('"wrong": only those of the classifier\'s labels above that are clearly wrong; [] if none.' if clip else "")
@@ -130,7 +134,9 @@ def story(conn: sqlite3.Connection, llm: LlmClient, settings: Settings, job: sql
     when = dates[0] if dates and dates[0] == dates[-1] else (f"{dates[0]} to {dates[-1]}" if dates else "unknown")
     lines = "\n".join(f"[{i}] {caps[i]}" for i in ids if i in caps)
     prompt = (
-        f"Write the title for a short slideshow of personal photos: {KINDS.get(r['type'], 'a collection')}.\n"
+        region.context(settings)
+        + region.season(settings, dates[0] if dates else None, [m["place"] for m in media])
+        + f"Write the title for a short slideshow of personal photos: {KINDS.get(r['type'], 'a collection')}.\n"
         f"Current title: {r['title']}. Current subtitle: {r['subtitle'] or 'none'}.\n"
         f"Dates: {when}. Places: {', '.join(places) or 'unknown'}. "
         f"People named by the owner: {', '.join(names) or 'none'}. Things seen: {', '.join(labels) or 'unknown'}.\n"
@@ -140,7 +146,8 @@ def story(conn: sqlite3.Connection, llm: LlmClient, settings: Settings, job: sql
         '"subtitle": at most 8 words, for example the place and the date;\n'
         '"captions": an object from the photo number in brackets to a caption of at most 10 words, '
         "only for the photos listed above.\n"
-        "Keep the people's names exactly as given; do not invent places, names or events."
+        "Keep the people's names exactly as given; do not invent places, names or events. "
+        "A season or the weather in the title must fit the dates and places above."
     )
     ans = llm.ask_json(SYSTEM, prompt, temperature=0.8, max_tokens=600)
     title = _short(ans.get("title"), 60)
@@ -194,7 +201,8 @@ def person(conn: sqlite3.Connection, llm: LlmClient, settings: Settings, job: sq
             GROUP BY p.id ORDER BY n DESC LIMIT 3""", (*ids, pid))]
     span = (years[0] if len(years) == 1 else f"{years[0]} to {years[-1]}") if years else "unknown"
     prompt = (
-        f"An album holds {len(ids)} photos of one person whose name we do not know yet.\n"
+        region.context(settings)
+        + f"An album holds {len(ids)} photos of one person whose name we do not know yet.\n"
         f"Years: {span}. Places: {', '.join(places) or 'unknown'}. Things seen: {', '.join(labels) or 'unknown'}. "
         f"Often photographed with: {', '.join(with_names) or 'nobody named yet'}.\n"
         + ("Some of the photos:\n" + "\n".join(f"- {c}" for c in sample) + "\n" if sample else "")
