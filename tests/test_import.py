@@ -267,3 +267,16 @@ def test_a_pause_before_the_process_started_settles(setup, conn):
     importer.run_action(conn, rid, "resume", 1)
     assert _run(rid) == 0
     assert importer.run_detail(conn, rid)["status"] == "done"
+
+
+def test_the_personal_vault_is_left_out(setup, conn, seafile):
+    vault = setup["src"] / "Personal Vault"
+    vault.mkdir()
+    (vault / "passport.jpg").write_bytes(b"secret")
+    _connect_local(conn, setup["src"])
+    names = [f["name"] for f in importer.folders(conn, "")]
+    assert "Personal Vault" not in names and "2019" in names
+    rid = _start(setup, conn)
+    assert _run(rid) == 0
+    assert not any("Personal Vault" in p for (_, p) in seafile.files)
+    assert importer.run_detail(conn, rid)["files"] == 4

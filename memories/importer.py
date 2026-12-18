@@ -53,6 +53,9 @@ GB = 1024 ** 3
 DATE_SLACK = 2                       # seconds: OneDrive keeps milliseconds, Seafile seconds
 LINK_FILES = 300                     # files per upload link (links expire)
 JUNK = {"desktop.ini", "thumbs.db", ".ds_store"}
+# OneDrive keeps the Personal Vault locked to apps: listing it fails with
+# "invalidResourceId: ObjectHandle is Invalid" (rclone issue #8736). Never listed or copied.
+VAULT = "Personal Vault"
 
 # Tests swap this for an httpx.MockTransport (the Microsoft Graph check).
 _graph_transport: httpx.BaseTransport | None = None
@@ -202,8 +205,8 @@ def folders(conn, path: str) -> list[dict[str, Any]]:
     settings = get_settings()
     with rclone_config(conn) as cfg:
         out = rclone_run(settings, cfg, "lsjson", "--dirs-only", "--no-modtime", "--no-mimetype", remote(path), timeout=60)
-    return sorted(({"name": d["Name"], "path": f"{path.strip('/')}/{d['Name']}".strip("/")} for d in json.loads(out)),
-                  key=lambda d: d["name"].lower())
+    return sorted(({"name": d["Name"], "path": f"{path.strip('/')}/{d['Name']}".strip("/")} for d in json.loads(out)
+                   if not (d["Name"] == VAULT and not path.strip("/"))), key=lambda d: d["name"].lower())
 
 
 # -- runs: what the admin page reads and changes -------------------------------------------------
@@ -462,8 +465,13 @@ class Importer:
     def plan(self) -> None:
         r = self.run_row()
         self.note(f"listing {'OneDrive/' + r['source'] if r['source'] else 'all of OneDrive'} (a few minutes for a large drive)")
+        if r["source"].split("/")[0] == VAULT:
+            raise Problem("OneDrive's Personal Vault cannot be read by apps: move its files to a normal folder first")
+        vault = ["--exclude", f"/{VAULT}/**"] if not r["source"] else []
         out = rclone_run(self.settings, self.cfg, "lsjson", "-R", "--files-only", "--hash", "--hash-type", "quickxor",
-                         "--no-mimetype", remote(r["source"]), timeout=3 * 3600)
+                         "--no-mimetype", *vault, remote(r["source"]), timeout=3 * 3600)
+        if vault:
+            self.note("the Personal Vault is left out (OneDrive keeps it locked to apps)", step=False)
         files = []
         for f in json.loads(out):
             if f["Name"].lower() in JUNK or f["Name"].startswith("~$"):
