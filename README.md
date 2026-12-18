@@ -322,7 +322,7 @@ Each batch:
 | --- | --- |
 | Space check | Needs the batch twice (download + Seafile's copy) plus the reserve free; otherwise it pauses and says how much is missing |
 | Download | `rclone copy`, which checks every file against OneDrive's QuickXorHash; then `rclone check` again |
-| Upload | Each file into the library with its OneDrive modified date (`last_modify`); a file already there with the same size is not sent again, one with another size is never replaced |
+| Upload | Each file into the library with its OneDrive modified date (`last_modify`), `IMPORT_UPLOADS` (4) at a time; the first file into a new folder goes alone. A file already there with the same size is not sent again, one with another size is never replaced |
 | Verify | Reads the library back: every size and every date |
 | Clean up | Deletes the staging copy |
 | Index | Asks for a scan and waits until the photo service has indexed the batch |
@@ -332,11 +332,15 @@ can pause, pause after the current batch, resume, retry or skip failed files, an
 It survives restarts: the worker starts the import again where it stopped. If Seafile does
 not keep the dates, it stops after the first file and asks before going on.
 
-The Personal Vault is always left out (OneDrive keeps it locked to apps). If OneDrive
+The Personal Vault ("Cofre Pessoal" in Portuguese, and its names in a few other languages) is always left out (OneDrive keeps it locked to apps). If OneDrive
 refuses to list other folders, which happens with shortcuts to shared folders whose owner
 removed or unshared them ("ObjectHandle is Invalid"), the import pauses before copying
 anything and names those folders. **Leave these folders out** lists OneDrive again without
 them. Nothing is left out without being asked.
+
+While an import lists or copies, the curator rests (`LLM_WAIT_FOR_IMPORT=1`), so Seafile has
+the CPU; a paused import does not hold it back. The model server itself stays loaded: for
+the most speed, `docker compose stop curator llm` during the move.
 
 Kept: everything inside the files (EXIF and video dates, GPS, camera) byte for byte, and each
 file's modified date. Not carried over: OneDrive albums, its people and tags, and edits saved

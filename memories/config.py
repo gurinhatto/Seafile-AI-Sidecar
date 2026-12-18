@@ -89,6 +89,7 @@ class Settings:
     import_dir: Path = field(default_factory=lambda: Path(_env("IMPORT_DIR", "/import")))  # type: ignore[arg-type]
     import_reserve_gb: float = field(default_factory=lambda: _float("IMPORT_RESERVE_GB", 20.0))
     # 1: the staging folder is on Seafile's disk, so a batch needs twice its size free there.
+    import_uploads: int = field(default_factory=lambda: _int("IMPORT_UPLOADS", 4))  # files sent to Seafile at once
     import_same_disk: bool = field(default_factory=lambda: _bool("IMPORT_SAME_DISK", True))
     rclone_bin: str = field(default_factory=lambda: _env("RCLONE_BIN", "rclone") or "rclone")
     alert_webhook_url: str | None = field(default_factory=lambda: _env("ALERT_WEBHOOK_URL"))
@@ -140,6 +141,7 @@ class Settings:
     llm_threads: int = field(default_factory=lambda: _int("LLM_THREADS", 0))
     # Outside LLM_WINDOW: work only while the Pi is idle, more gently than at night.
     llm_idle: bool = field(default_factory=lambda: _bool("LLM_IDLE", True))
+    llm_wait_for_import: bool = field(default_factory=lambda: _bool("LLM_WAIT_FOR_IMPORT", True))  # rest while OneDrive imports
     llm_idle_max_cpu: float = field(default_factory=lambda: _float("LLM_IDLE_MAX_CPU", 25.0))  # % of the whole board
     llm_idle_after: int = field(default_factory=lambda: _int("LLM_IDLE_AFTER", 600))  # seconds idle before starting
     llm_idle_batch_size: int = field(default_factory=lambda: _int("LLM_IDLE_BATCH_SIZE", 1))

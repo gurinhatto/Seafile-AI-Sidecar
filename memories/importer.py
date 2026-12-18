@@ -27,7 +27,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent import futures
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
@@ -55,7 +57,9 @@ LINK_FILES = 300                     # files per upload link (links expire)
 JUNK = {"desktop.ini", "thumbs.db", ".ds_store"}
 # OneDrive keeps the Personal Vault locked to apps: listing it fails with
 # "invalidResourceId: ObjectHandle is Invalid" (rclone issue #8736). Never listed or copied.
-VAULT = "Personal Vault"
+# OneDrive names the Personal Vault in the account's language; it is locked to apps in every one.
+VAULTS = ("Personal Vault", "Cofre Pessoal", "Almacén personal", "Coffre-fort personnel", "Persönlicher Tresor",
+          "Cassaforte personale", "Persoonlijke kluis")
 
 # Tests swap this for an httpx.MockTransport (the Microsoft Graph check).
 _graph_transport: httpx.BaseTransport | None = None
@@ -222,7 +226,7 @@ def folders(conn, path: str) -> list[dict[str, Any]]:
     with rclone_config(conn) as cfg:
         out = rclone_run(settings, cfg, "lsjson", "--dirs-only", "--no-modtime", "--no-mimetype", remote(path), timeout=60)
     return sorted(({"name": d["Name"], "path": f"{path.strip('/')}/{d['Name']}".strip("/")} for d in json.loads(out)
-                   if not (d["Name"] == VAULT and not path.strip("/"))), key=lambda d: d["name"].lower())
+                   if not (d["Name"] in VAULTS and not path.strip("/"))), key=lambda d: d["name"].lower())
 
 
 # -- runs: what the admin page reads and changes -------------------------------------------------
@@ -373,6 +377,33 @@ def staging_disk(settings: Settings) -> dict[str, Any] | None:
 # -- the import process --------------------------------------------------------------------------
 
 
+class _Sender:
+    """Sends one file; called from the upload threads. Each thread keeps its own upload link
+    (renewed every LINK_FILES files) and touches neither the database nor the run."""
+
+    def __init__(self, sf: SeafileClient, repo_id: str):
+        self.sf, self.repo_id, self.local = sf, repo_id, threading.local()
+
+    def __call__(self, job) -> dict[str, Any]:
+        f, _, folder, local, _ = job
+        tl = self.local
+        for attempt in range(3):
+            try:
+                if getattr(tl, "link", None) is None or tl.used >= LINK_FILES:
+                    tl.link, tl.used = self.sf.upload_link(self.repo_id), 0
+                got = self.sf.upload_file(tl.link, local, folder, f["mtime"])
+                tl.used += 1
+                return got
+            except SeafileError as e:
+                if isinstance(e, SeafileAuthError) or (isinstance(e, SeafileUnavailable) and attempt == 2):
+                    raise
+                tl.link = None
+                if attempt == 2:
+                    return {"error": str(e)}
+                time.sleep(5 * (attempt + 1))
+        return {"error": "not sent"}
+
+
 class Importer:
     def __init__(self, run_id: int) -> None:
         self.settings = get_settings()
@@ -491,10 +522,10 @@ class Importer:
     def plan(self) -> None:
         r = self.run_row()
         self.note(f"listing {'OneDrive/' + r['source'] if r['source'] else 'all of OneDrive'} (a few minutes for a large drive)")
-        if r["source"].split("/")[0] == VAULT:
+        if r["source"].split("/")[0] in VAULTS:
             raise Problem("OneDrive's Personal Vault cannot be read by apps: move its files to a normal folder first")
         skip = json.loads(r["skip_folders"] or "[]")
-        excludes = [x for f in ([VAULT] if not r["source"] else []) + skip for x in ("--exclude", f"/{_glob_escape(f)}/**")]
+        excludes = [x for f in (list(VAULTS) if not r["source"] else []) + skip for x in ("--exclude", f"/{_glob_escape(f)}/**")]
         try:
             lr = subprocess.run([self.settings.rclone_bin, "--config", str(self.cfg), "lsjson", "-R", "--files-only", "--hash",
                                  "--hash-type", "quickxor", "--no-mimetype", *excludes, remote(r["source"])],
@@ -653,25 +684,27 @@ class Importer:
         r = self.run_row()
         pending = self._files(k, "pending")
         total = len(self._files(k))
-        self.note(f"batch {k}: uploading {n(len(pending))} files to {r['repo_name']}{r['target'] if r['target'] != '/' else ''}")
+        streams = max(1, self.settings.import_uploads)
+        self.note(f"batch {k}: uploading {n(len(pending))} files to {r['repo_name']}{r['target'] if r['target'] != '/' else ''}"
+                  + (f", {streams} at a time" if streams > 1 else ""))
         by_folder: dict[str, list] = {}
         for f in pending:
             by_folder.setdefault(self._folder(r, f["path"]), []).append(f)
-        done = total - len(pending)
-        sent = 0
+        self.done, self.sent = total - len(pending), 0
         started = time.monotonic()
         with _seafile_for(self.conn, r["user_id"]) as sf:
-            link, used = None, 0
-            dates_checked = False
+            # What to send: files already there (from before a restart) are settled first.
+            jobs: list[tuple[Any, str, str, Path, bool]] = []      # file, name, folder, local copy, folder is new
             for folder, files in sorted(by_folder.items()):
+                self.check()
                 present = self._listing(sf, r["repo_id"], folder)
+                new_folder = present is None
                 for f in files:
-                    self.check()
                     name = PurePosixPath(f["path"]).name
-                    have = present.get(name)
+                    have = (present or {}).get(name)
                     if have and have.get("size") == f["size"]:
                         self._file_ok(f)          # uploaded before a restart
-                        done += 1
+                        self.done += 1
                         continue
                     if have:
                         self._file_error(f, "a different file of this name is already in the library")
@@ -681,37 +714,70 @@ class Importer:
                         # The staging copy is gone (deleted by hand?): download the batch again.
                         self.set_batch(k, status="downloading")
                         raise Problem(f"{f['path']} is missing from the staging folder: resume to download batch {k} again")
-                    for attempt in range(3):
-                        try:
-                            if link is None or used >= LINK_FILES:
-                                link, used = sf.upload_link(r["repo_id"]), 0
-                            got = sf.upload_file(link, local, folder, f["mtime"])
-                            used += 1
-                            break
-                        except SeafileError as e:
-                            if isinstance(e, SeafileAuthError) or (isinstance(e, SeafileUnavailable) and attempt == 2):
-                                raise
-                            link = None
-                            if attempt == 2:
-                                got = {"error": str(e)}
-                            else:
-                                time.sleep(5 * (attempt + 1))
-                    if "error" in got:
-                        self._file_error(f, f"upload failed: {got['error']}"[:300])
-                        continue
-                    if got.get("name") != name:
-                        self._file_error(f, f"Seafile stored it as {got.get('name')!r}: a file of that name appeared")
-                        continue
+                    jobs.append((f, name, folder, local, new_folder))
+                    new_folder = False
+
+            def settle(job, got) -> None:
+                f, name, folder = job[0], job[1], job[2]
+                if "error" in got:
+                    self._file_error(f, f"upload failed: {got['error']}"[:300])
+                elif got.get("name") != name:
+                    self._file_error(f, f"Seafile stored it as {got.get('name')!r}: a file of that name appeared")
+                else:
                     self._file_ok(f)
-                    done += 1
-                    sent += f["size"]
-                    if not dates_checked:
-                        self._check_dates(sf, r, folder, [f], first=True)
-                        dates_checked = True
-                    if done % 20 == 0:
-                        self.set_batch(k, uploaded=done)
+                    self.done += 1
+                    self.sent += f["size"]
+                    if self.done % 20 == 0:
+                        self.set_batch(k, uploaded=self.done)
                         secs = max(1e-3, time.monotonic() - started)
-                        self.progress(step="upload", files=done, total_files=total, speed=sent / secs, batch=k)
+                        self.progress(step="upload", files=self.done, total_files=total, speed=self.sent / secs, batch=k)
+
+            send = _Sender(sf, r["repo_id"])
+            # One at a time until Seafile has shown it keeps the dates.
+            i = 0
+            while i < len(jobs):
+                self.check()
+                job = jobs[i]
+                i += 1
+                got = send(job)
+                settle(job, got)
+                if "error" not in got and got.get("name") == job[1]:
+                    self._check_dates(sf, r, job[2], [job[0]], first=True)
+                    break
+            # The rest in parallel. The first file into a new folder goes alone, so that two uploads
+            # never create the same folder at once.
+            inflight: dict[Any, tuple] = {}
+
+            def collect(everything: bool = False) -> None:
+                if not inflight:
+                    return
+                ready, _ = futures.wait(list(inflight), return_when=futures.ALL_COMPLETED if everything else futures.FIRST_COMPLETED)
+                for fut in ready:
+                    settle(inflight.pop(fut), fut.result())
+
+            with futures.ThreadPoolExecutor(streams, thread_name_prefix="upload") as pool:
+                try:
+                    for job in jobs[i:]:
+                        self.check()
+                        if job[4]:
+                            collect(everything=True)
+                            settle(job, send(job))
+                            continue
+                        while len(inflight) >= streams:
+                            collect()
+                        inflight[pool.submit(send, job)] = job
+                    while inflight:
+                        collect()
+                except BaseException:
+                    # Pause, cancel or a Seafile outage: let the uploads under way finish and keep what got in.
+                    for fut in list(inflight):
+                        fut.cancel()
+                    futures.wait(list(inflight))
+                    for fut, job in list(inflight.items()):
+                        if not fut.cancelled() and fut.exception() is None:
+                            settle(job, fut.result())
+                    raise
+            done = self.done
             self.set_batch(k, uploaded=done)
             self.note(f"batch {k}: {n(done)} of {n(total)} files in Seafile; checking every size and date", step=False)
             for folder, files in sorted(by_folder.items()):
@@ -729,13 +795,13 @@ class Importer:
         parts = [p for p in (r["target"].strip("/"), "" if parent == "." else parent) if p]
         return "/" + "/".join(parts) if parts else "/"
 
-    def _listing(self, sf: SeafileClient, repo_id: str, folder: str) -> dict[str, dict]:
+    def _listing(self, sf: SeafileClient, repo_id: str, folder: str) -> dict[str, dict] | None:
         try:
             items = sf.list_dir(repo_id, folder)
         except SeafileUnavailable:
             raise
         except SeafileError:
-            return {}            # the folder does not exist yet
+            return None          # the folder does not exist yet
         return {i["name"]: i for i in items if i.get("type", "file") == "file"}
 
     def _status(self, f) -> str:
@@ -751,7 +817,7 @@ class Importer:
     def _check_dates(self, sf: SeafileClient, r, folder: str, files: list, first: bool = False) -> None:
         if not files:
             return
-        present = self._listing(sf, r["repo_id"], folder)
+        present = self._listing(sf, r["repo_id"], folder) or {}
         allow = bool(self.run_row()["allow_new_dates"])
         for f in files:
             name = PurePosixPath(f["path"]).name

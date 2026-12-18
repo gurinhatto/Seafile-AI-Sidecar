@@ -7,8 +7,8 @@ Loop:
    apart, optionally with fewer threads (LLM_IDLE_THREADS). Any activity above that limit
    stops it after the current job and the 10 minutes start again. With LLM_IDLE off it
    sleeps until the window opens.
-2. Busy board (CPU >= LLM_MAX_CPU, memory below LLM_MIN_FREE_MB, or the chip at
-   LLM_MAX_TEMP_C): hibernate for LLM_HIBERNATE_SECONDS, then look again.
+2. Busy board (CPU >= LLM_MAX_CPU, memory below LLM_MIN_FREE_MB, the chip at
+   LLM_MAX_TEMP_C, or a OneDrive import listing or copying, unless LLM_WAIT_FOR_IMPORT=0): hibernate for LLM_HIBERNATE_SECONDS, then look again.
 3. Otherwise plan the queue (hourly), run one batch of LLM_BATCH_SIZE jobs,
    checking the board again before each job, then rest LLM_BATCH_PAUSE seconds
    so the chip cools and Seafile gets the CPU back.
@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import signal
+import sqlite3
 import time
 from datetime import datetime
 
@@ -59,6 +60,15 @@ def describe_job(job) -> str:
         return f"album title for person {target}"
     return f"{kind} {target}"
 
+
+
+def importing(conn) -> str | None:
+    """A OneDrive import under way (a paused one does not count): Seafile needs the CPU and the disk."""
+    try:
+        row = conn.execute("SELECT id FROM import_runs WHERE status IN ('planning', 'running') ORDER BY id LIMIT 1").fetchone()
+    except sqlite3.OperationalError:
+        return None              # the table is not there yet (migrations not run)
+    return f"OneDrive import {row[0]} is running" if row else None
 
 class Mode:
     """How hard the curator works: at night (the window) or by day while the Pi is idle."""
@@ -201,6 +211,10 @@ class Curator:
 
     def busy(self, mode: Mode) -> str | None:
         s = self.settings
+        if s.llm_wait_for_import:
+            reason = importing(self.conn)
+            if reason:
+                return reason
         if mode.name == "night":
             return guard.busy_reason(s)
         return guard.busy_reason(s, max_cpu=mode.max_cpu)

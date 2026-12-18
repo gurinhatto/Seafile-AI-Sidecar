@@ -270,15 +270,15 @@ def test_a_pause_before_the_process_started_settles(setup, conn):
 
 
 def test_the_personal_vault_is_left_out(setup, conn, seafile):
-    vault = setup["src"] / "Personal Vault"
+    vault = setup["src"] / "Cofre Pessoal"
     vault.mkdir()
     (vault / "passport.jpg").write_bytes(b"secret")
     _connect_local(conn, setup["src"])
     names = [f["name"] for f in importer.folders(conn, "")]
-    assert "Personal Vault" not in names and "2019" in names
+    assert "Cofre Pessoal" not in names and "2019" in names
     rid = _start(setup, conn)
     assert _run(rid) == 0
-    assert not any("Personal Vault" in p for (_, p) in seafile.files)
+    assert not any("Cofre Pessoal" in p for (_, p) in seafile.files)
     assert importer.run_detail(conn, rid)["files"] == 4
 
 
@@ -319,3 +319,75 @@ def test_rclone_error_prefers_the_reason_over_the_summary():
            "2026/12/18 16:19:31 NOTICE: Failed to lsjson with 1 errors: last error was: ...\n")
     assert importer._rclone_error(err).startswith("Shared/Trip: error listing")
     assert importer.failed_folders(err) == ["Shared/Trip"]
+
+
+def test_uploads_run_several_at_a_time_and_a_new_folder_is_made_by_one(setup, conn, seafile, monkeypatch):
+    import threading
+    import time as _time
+
+    from memories.seafile import SeafileClient
+
+    for i in range(24):
+        p = setup["src"] / ("Trips" if i < 12 else "Trips/Beach") / f"IMG_{i:03}.jpg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(os.urandom(5_000 + i))
+        os.utime(p, (1500000000 + i, 1500000000 + i))
+    lock, now, most, first_in = threading.Lock(), [0], [0], {}
+    real = SeafileClient.upload_file
+
+    def counted(self, link, local, folder, mtime):
+        with lock:
+            now[0] += 1
+            most[0] = max(most[0], now[0])
+            if folder not in first_in:
+                first_in[folder] = now[0]          # how many uploads ran when the folder's first file went
+        _time.sleep(0.02)
+        try:
+            return real(self, link, local, folder, mtime)
+        finally:
+            with lock:
+                now[0] -= 1
+
+    monkeypatch.setattr(SeafileClient, "upload_file", counted)
+    rid = _start(setup, conn)
+    assert _run(rid) == 0
+    run = importer.run_detail(conn, rid)
+    assert run["status"] == "done" and run["counts"] == {"uploaded": 28}
+    assert most[0] > 1 and all(v == 1 for v in first_in.values())
+    for i in range(24):
+        rel = ("Trips" if i < 12 else "Trips/Beach") + f"/IMG_{i:03}.jpg"
+        f = seafile.files[("lib1", f"/OneDrive/{rel}")]
+        assert f.data == (setup["src"] / rel).read_bytes() and f.mtime == 1500000000 + i
+
+
+def test_a_pause_during_parallel_uploads_keeps_what_got_in(setup, conn, seafile, monkeypatch):
+    from memories.seafile import SeafileClient
+
+    for i in range(20):
+        p = setup["src"] / "Many" / f"IMG_{i:03}.jpg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(os.urandom(4_000))
+    real, calls = SeafileClient.upload_file, [0]
+
+    def pausing(self, link, local, folder, mtime):
+        calls[0] += 1
+        if calls[0] == 8:
+            c = importer.connect()
+            c.execute("UPDATE import_runs SET want = 'pause'")
+            c.close()
+        return real(self, link, local, folder, mtime)
+
+    monkeypatch.setattr(SeafileClient, "upload_file", pausing)
+    rid = _start(setup, conn)
+    _run(rid)
+    run = importer.run_detail(conn, rid)
+    assert run["status"] == "paused"
+    sent = sum(1 for (_, p) in seafile.files if p.startswith("/OneDrive/Many/"))
+    assert 0 < sent < 20
+    monkeypatch.setattr(SeafileClient, "upload_file", real)
+    importer.run_action(conn, rid, "resume", setup["uid"])
+    assert _run(rid) == 0
+    run = importer.run_detail(conn, rid)
+    assert run["status"] == "done" and run["counts"] == {"uploaded": 24}
+    assert sum(1 for (_, p) in seafile.files if p.startswith("/OneDrive/Many/")) == 20
+    assert not any("(1)" in p for (_, p) in seafile.files)

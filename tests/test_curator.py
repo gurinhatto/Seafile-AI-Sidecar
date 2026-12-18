@@ -464,3 +464,24 @@ def test_caption_request_constrains_the_answer(client, seafile, conn, env, qwen)
     assert photo["options"]["num_predict"] == 400
     # Text-only tasks keep plain JSON mode.
     assert all(c["format"] == "json" for c in qwen.calls if not c["messages"][1].get("images"))
+
+
+def test_rests_while_a_onedrive_import_runs(client, seafile, conn, env, qwen, monkeypatch):
+    _library(client, seafile, conn, env)
+    cur = Curator()
+    cur.conn = conn
+    cl = llm_mod.LlmClient(cur.settings)
+    monkeypatch.setattr(guard, "busy_reason", lambda settings, cpu=None, max_cpu=None: None)
+    conn.execute("INSERT INTO import_runs (user_id, source, repo_id, repo_name, target, batch_bytes, status, created_at, updated_at) "
+                 "VALUES (1, '', 'lib1', 'Photos', '/', 1, 'running', 0, 0)")
+    assert cur.step(cl) == cur.settings.llm_hibernate_seconds and qwen.calls == []
+    state = json.loads(conn.execute("SELECT value FROM kv WHERE key = 'curator_state'").fetchone()[0])
+    assert state["state"] == "hibernating" and "OneDrive import" in state["reason"]
+    conn.execute("UPDATE import_runs SET status = 'paused'")       # paused: the curator may work
+    cur.step(cl)
+    assert len(qwen.calls) >= 1
+    conn.execute("UPDATE import_runs SET status = 'running'")
+    cur.settings = dataclasses.replace(cur.settings, llm_wait_for_import=False)
+    cur.step(cl)                                                       # LLM_WAIT_FOR_IMPORT=0: it does not rest
+    state = json.loads(conn.execute("SELECT value FROM kv WHERE key = 'curator_state'").fetchone()[0])
+    assert state["state"] != "hibernating"
