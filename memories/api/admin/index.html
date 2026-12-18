@@ -4,7 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#1e2a31">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="OD admin">
   <title>OrangeDrive admin</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="favicon.png" type="image/png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="stylesheet" href="admin.css">
   <script src="admin.js" defer></script>
 </head>
@@ -19,6 +25,7 @@
         <label class="field" id="otp-row" hidden>Two-factor code <input name="otp" inputmode="numeric" autocomplete="one-time-code"></label>
         <button type="submit" class="btn">Sign in</button>
       </form>
+      <button type="button" class="btn info small install" data-install hidden>Install app</button>
       <p id="login-error" class="error-text" role="alert"></p>
     </section>
   </div>
@@ -52,6 +59,7 @@
         <div class="right">
           <span id="updated" class="small"></span>
           <label class="toggle small"><input type="checkbox" id="auto" checked> Auto refresh</label>
+          <button type="button" class="btn info small install" data-install hidden>Install app</button>
           <button type="button" class="btn plain small" id="refresh">Refresh</button>
           <button type="button" class="btn plain small" id="signout">Sign out</button>
         </div>

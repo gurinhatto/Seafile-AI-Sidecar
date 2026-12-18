@@ -1350,7 +1350,48 @@ async function signIn(evt) {
   }
 }
 
+// Installable app (PWA) -------------------------------------------------------------------------------
+// Chrome and Edge offer the install prompt (beforeinstallprompt) only over HTTPS; Safari on iPhone
+// installs through Share -> Add to Home Screen. The button hides once the console runs installed.
+let installPrompt = null;
+const standalone = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+function showInstall() {
+  document.querySelectorAll("[data-install]").forEach((b) => { b.hidden = standalone(); });
+}
+
+async function install() {
+  if (installPrompt) {
+    installPrompt.prompt();
+    const { outcome } = await installPrompt.userChoice;
+    installPrompt = null;
+    if (outcome === "accepted") toast("Installed: open OrangeDrive admin from your apps");
+    showInstall();
+    return;
+  }
+  if (!window.isSecureContext) {
+    toast("Installing needs HTTPS: open the console at its https:// address (Tailscale HTTPS or Caddy) and try again", true);
+  } else if (isIOS()) {
+    toast("On iPhone or iPad: tap Share, then Add to Home Screen");
+  } else {
+    toast("Use the browser menu: Install OrangeDrive admin (or Apps → Install this site as an app)");
+  }
+}
+
+function setupInstall() {
+  if ("serviceWorker" in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register("sw.js", { scope: "./" }).catch(() => {});
+  }
+  window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installPrompt = e; showInstall(); });
+  window.addEventListener("appinstalled", () => { installPrompt = null; showInstall(); });
+  matchMedia("(display-mode: standalone)").addEventListener("change", showInstall);
+  document.querySelectorAll("[data-install]").forEach((b) => b.addEventListener("click", install));
+  showInstall();
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+  setupInstall();
   $("login-form").addEventListener("submit", signIn);
   $("refresh").addEventListener("click", refreshNow);
   $("auto").addEventListener("change", schedule);

@@ -63,6 +63,27 @@ def test_page_is_served_with_strict_headers(admin_env, client):
     assert client.get("/memories/admin/secrets.txt").status_code == 404
 
 
+def test_page_is_an_installable_app(admin_env, client):
+    import json as _json
+
+    page = client.get("/memories/admin/").text
+    assert 'rel="manifest" href="manifest.webmanifest"' in page and "data-install" in page
+    r = client.get("/memories/admin/manifest.webmanifest")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/manifest+json")
+    m = _json.loads(r.text)
+    assert m["display"] == "standalone" and m["scope"] == m["start_url"] == "/memories/admin/"
+    sizes = {(i["sizes"], i.get("purpose", "any")) for i in m["icons"]}
+    assert ("192x192", "any") in sizes and ("512x512", "any") in sizes and ("512x512", "maskable") in sizes
+    for i in m["icons"]:
+        png = client.get(f"/memories/admin/{i['src']}")
+        assert png.status_code == 200 and png.content[:8] == b"\x89PNG\r\n\x1a\n"
+    sw = client.get("/memories/admin/sw.js")
+    assert sw.status_code == 200 and sw.headers["content-type"].startswith("text/javascript")
+    assert "/memories/v1" in sw.text            # the API is never cached
+    csp = client.get("/memories/admin/").headers["content-security-policy"]
+    assert "manifest-src 'self'" in csp and "worker-src 'self'" in csp
+
+
 def test_api_stats_keep_route_templates_not_names(admin_env, client, seafile, conn):
     h, uid = _login(client, seafile, "ana", "ana@example.com")
     add_media(conn, uid, "2024-01-01T10:00:00")

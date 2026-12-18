@@ -31,11 +31,17 @@ page_router = APIRouter(tags=["admin"])   # the page itself, under /memories/adm
 
 PAGE_DIR = Path(__file__).parent / "admin"
 PAGE_FILES = {"": ("index.html", "text/html; charset=utf-8"), "admin.js": ("admin.js", "text/javascript; charset=utf-8"),
-              "admin.css": ("admin.css", "text/css; charset=utf-8")}
+              "admin.css": ("admin.css", "text/css; charset=utf-8"),
+              # Installable app (PWA): manifest, service worker, icons.
+              "manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+              "sw.js": ("sw.js", "text/javascript; charset=utf-8"),
+              **{f: (f, "image/png") for f in ("favicon.png", "icon-192.png", "icon-512.png", "icon-maskable-512.png",
+                                              "apple-touch-icon.png")}}
 PAGE_HEADERS = {
     # Only this page's own files and calls; nothing inline, no framing, no referrer.
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-                               "img-src 'self' data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                               "img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; "
+                               "form-action 'none'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-cache",

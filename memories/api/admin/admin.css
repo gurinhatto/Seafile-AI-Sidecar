@@ -263,3 +263,6 @@ ol.steps li { margin: 3px 0; }
 .mass.flat { position: static; border: 0; background: none; padding: 10px 0 0; }
 .browser ul.folders a::before { content: ""; display: inline-block; width: 13px; height: 9px; margin-right: 7px; border-radius: 1px 3px 2px 2px;
   background: var(--warning); vertical-align: 0; }
+
+/* Install app (PWA) */
+.login .install { margin-top: 12px; width: 100%; justify-content: center; text-align: center; padding: 6px 8px; font-size: 13px; }

@@ -37,6 +37,7 @@ Phone app --HTTPS--> Seafile's Caddy (seafile-caddy)
 | `memories/importer.py` | OneDrive import (rclone download, Seafile API upload), run by the worker |
 | `migrations/` | Alembic migrations (the schema) |
 | `compose.yml`, `Dockerfile` | Deployment next to Seafile 12 Docker (reuses its Caddy) |
+| `scripts/tls_setup.sh` | HTTPS on the Pi's Tailscale name through Seafile's Caddy |
 | `deploy/Caddyfile` | Only for a hand-written Caddyfile setup instead of Seafile's caddy-docker-proxy |
 | `scripts/` | GeoNames download, model download, backup, benchmark |
 
@@ -308,6 +309,19 @@ show only the admin's own account unless `ADMIN_CONTENT_ALL=1`. Running jobs are
 changed. Running faces again on a photo forgets the people fixes made on it; the page warns
 first. Every action is logged with the admin's user id.
 
+### Installing the console as an app
+
+The console is an installable web app (PWA): **Install app** (blue, top right and on the
+sign-in card) adds it to the desktop, the dock or the phone's home screen, where it opens
+in its own window. Chrome and Edge show their install dialog; Safari on iPhone and iPad
+installs through Share → Add to Home Screen, and the button says so.
+
+Browsers install only from an `https://` address (or localhost). Over plain
+`http://<pi>.ts.net` the button explains this instead: turn on HTTPS first (Tailscale
+HTTPS certificates through Caddy). The service worker keeps a copy of the console's own
+files so it opens when the Pi cannot be reached; it never stores API answers or the
+token. Each window still asks you to sign in, as a browser tab does.
+
 ## Moving photos from OneDrive
 
 Admin console → **OneDrive import**. rclone copies from OneDrive to a staging folder on the
@@ -367,6 +381,30 @@ only in OneDrive's photo viewer.
   `ALERT_WEBHOOK_URL` when the disk is over 85% or jobs are stuck.
 - **Restarts**: jobs left running go back to pending; finished work never repeats.
 - Tokens and passwords are never logged; access logs are off.
+
+### HTTPS on the Tailscale name
+
+`sudo ./scripts/tls_setup.sh` turns on https://<pi>.<tailnet>.ts.net for Seafile, the apps
+and the admin console, with a Let's Encrypt certificate that renews by itself. First, in the
+Tailscale admin console (DNS page), turn on MagicDNS and **HTTPS Certificates**.
+
+The script finds Seafile's compose folder from the `seafile-caddy` container and checks that
+`SEAFILE_SERVER_HOSTNAME` is this machine's Tailscale name. Seafile's site address is the `caddy:`
+label in Seafile's own `seafile-server.yml`, which the script reads but never edits: it must
+be `${SEAFILE_SERVER_PROTOCOL:-http}://${SEAFILE_SERVER_HOSTNAME}` as Seafile ships it (or
+typed out as https); a typed-out `http://` address stops the script before any change, with
+the line to fix. After the restart it checks that every container's `caddy` label is https. It then asks Tailscale for the
+certificate once (which shows whether HTTPS is on) and adds `caddy-tailscale.yml` to
+Seafile's `COMPOSE_FILE`. That file mounts `/var/run/tailscale/tailscaled.sock` into Caddy,
+which then gets and renews the certificate itself. The script sets
+`SEAFILE_SERVER_PROTOCOL=https` in both `.env` files and `SEAFILE_URL=https://...` in this
+one, recreates the containers, and checks the address with certificate checking on.
+`--dry-run` shows the changes first, `--undo` goes back to http, and every `.env` it changes
+is copied to `.env.bak-<date>` first.
+
+Afterwards, change the server to `https://...` in the phone apps and the Seafile clients;
+plain http is redirected. Uploads still go to Seafile directly (`SEAFILE_INTERNAL_URL`).
+The certificate's name appears in the public certificate logs.
 
 ### Firewall
 
