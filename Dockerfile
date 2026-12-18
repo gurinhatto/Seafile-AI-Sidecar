@@ -13,6 +13,7 @@ RUN apt-get update \
 
 # rclone for the OneDrive import: the official build, checked against pinned checksums
 # (Debian's package is too old to compute OneDrive's QuickXorHash on local files).
+# The download server refuses Python's default User-Agent, hence the header.
 ARG RCLONE_VERSION=1.76.1
 ARG TARGETARCH
 RUN set -eu; arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
@@ -22,7 +23,7 @@ RUN set -eu; arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
       *) echo "no rclone checksum for $arch" >&2; exit 1 ;; \
     esac; \
     zip="rclone-v${RCLONE_VERSION}-linux-${arch}.zip"; \
-    python -c "import urllib.request,sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" \
+    python -c "import shutil,sys,urllib.request as u; r=u.urlopen(u.Request(sys.argv[1], headers={'User-Agent': 'docker-build'})); shutil.copyfileobj(r, open(sys.argv[2], 'wb'))" \
       "https://downloads.rclone.org/v${RCLONE_VERSION}/${zip}" "/tmp/${zip}"; \
     echo "${sum}  /tmp/${zip}" | sha256sum -c -; \
     python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[2], '/tmp')" \
