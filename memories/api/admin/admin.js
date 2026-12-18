@@ -1132,6 +1132,7 @@ function activeRun(r) {
       r.wait_index ? "waits for indexing" : "does not wait for indexing", r.bwlimit_mb ? `${r.bwlimit_mb} MB/s at most` : null,
       r.allow_new_dates ? "goes on without dates" : null].filter(Boolean).join(" · ")],
   ];
+  if (r.skip_folders && r.skip_folders.length) rows.push(["Left out", r.skip_folders.join(" · ")]);
   const meters = [];
   if (r.bytes) meters.push(meter("All of it", done, r.bytes, `${bytes(done)} of ${bytes(r.bytes)} in Seafile`));
   if (p.step === "download" && p.total) {
@@ -1156,6 +1157,11 @@ function activeRun(r) {
       actions.push(button("Go on without dates", "warning", () => runAct(r.id, "allow_new_dates", "Going on: files without a date inside get the upload day",
         "Go on even though Seafile does not keep the files' dates? Photos with a date inside the file are not affected.")));
     }
+    if (r.unreadable && r.unreadable.length) {
+      actions.push(button("Leave these folders out", "warning", () => runAct(r.id, "skip_unreadable",
+        "Listing OneDrive again without those folders",
+        `Leave these folders out of the import? Nothing in them is copied:\n\n${r.unreadable.join("\n")}`)));
+    }
     actions.push(button("Resume", "", () => runAct(r.id, "resume", "Resuming: the worker starts it within a few seconds")));
   }
   if (r.failed.length && r.status === "paused") {
@@ -1169,6 +1175,9 @@ function activeRun(r) {
   }
   parts.push(panel(`Import ${r.id}`, body(
     r.error ? el("div", { class: "banner" }, r.error) : null,
+    r.unreadable && r.unreadable.length ? el("div", {},
+      el("p", { class: "muted", text: "Folders OneDrive would not list:" }),
+      el("ul", {}, r.unreadable.map((f) => el("li", { text: `OneDrive/${r.source ? r.source + "/" : ""}${f}` })))) : null,
     el("div", { class: "cols" }, kv(rows), el("div", {}, meters)),
     el("div", { class: "mass flat" }, actions))));
   parts.push(panel("Batches", flush(table(

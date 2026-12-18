@@ -189,8 +189,24 @@ def rclone_run(settings: Settings, cfg: Path, *args: str, timeout: float = 120) 
     return r.stdout
 
 
+_FAILED_DIR = re.compile(r"ERROR : (.*?): (?:error listing|failed to open directory|couldn't list|error reading)")
+
+
+def failed_folders(stderr: str) -> list[str]:
+    """The folders rclone could not list, from its 'ERROR : <folder>: ...' lines ('' = the top)."""
+    out: list[str] = []
+    for ln in (stderr or "").splitlines():
+        m = _FAILED_DIR.search(ln)
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
 def _rclone_error(stderr: str) -> str:
     lines = [ln for ln in (stderr or "").strip().splitlines() if ln.strip()]
+    errors = [ln for ln in lines if " ERROR " in ln]
+    if errors:                       # the reason, not the summary line
+        return errors[-1].split(" ERROR : ", 1)[-1][-400:]
     for ln in reversed(lines):
         try:
             return str(json.loads(ln).get("msg", ln))[:400]
@@ -263,7 +279,8 @@ def create_run(conn, admin_id: int, source: str, repo_id: str | None, new_librar
     return rid
 
 
-ACTIONS = ("pause", "resume", "cancel", "pause_after_batch", "keep_going", "allow_new_dates", "retry_failed", "skip_failed")
+ACTIONS = ("pause", "resume", "cancel", "pause_after_batch", "keep_going", "allow_new_dates", "retry_failed", "skip_failed",
+           "skip_unreadable")
 
 
 def run_action(conn, run_id: int, action: str, admin_id: int) -> None:
@@ -281,6 +298,13 @@ def run_action(conn, run_id: int, action: str, admin_id: int) -> None:
                      "WHERE id = ?", (t, run_id))
     elif action == "cancel":
         conn.execute("UPDATE import_runs SET want = 'cancel', updated_at = ? WHERE id = ?", (t, run_id))
+    elif action == "skip_unreadable":
+        bad = json.loads(r["unreadable"] or "[]")
+        if not bad:
+            raise Problem("no unreadable folders to leave out")
+        skip = sorted(set(json.loads(r["skip_folders"] or "[]")) | set(bad))
+        conn.execute("UPDATE import_runs SET skip_folders = ?, unreadable = '[]', want = 'run', error = NULL, "
+                     "step = 'listing again without those folders', updated_at = ? WHERE id = ?", (json.dumps(skip), t, run_id))
     elif action == "pause_after_batch":
         conn.execute("UPDATE import_runs SET pause_after_batch = 1, updated_at = ? WHERE id = ?", (t, run_id))
     elif action == "keep_going":
@@ -304,6 +328,8 @@ def run_action(conn, run_id: int, action: str, admin_id: int) -> None:
 def _run_dict(r) -> dict[str, Any]:
     d = dict(r)
     d["progress"] = json.loads(r["progress"]) if r["progress"] else None
+    d["unreadable"] = json.loads(r["unreadable"] or "[]")
+    d["skip_folders"] = json.loads(r["skip_folders"] or "[]")
     for k in ("only_media", "wait_index", "allow_new_dates", "pause_after_batch"):
         d[k] = bool(d[k])
     return d
@@ -467,11 +493,34 @@ class Importer:
         self.note(f"listing {'OneDrive/' + r['source'] if r['source'] else 'all of OneDrive'} (a few minutes for a large drive)")
         if r["source"].split("/")[0] == VAULT:
             raise Problem("OneDrive's Personal Vault cannot be read by apps: move its files to a normal folder first")
-        vault = ["--exclude", f"/{VAULT}/**"] if not r["source"] else []
-        out = rclone_run(self.settings, self.cfg, "lsjson", "-R", "--files-only", "--hash", "--hash-type", "quickxor",
-                         "--no-mimetype", *vault, remote(r["source"]), timeout=3 * 3600)
-        if vault:
+        skip = json.loads(r["skip_folders"] or "[]")
+        excludes = [x for f in ([VAULT] if not r["source"] else []) + skip for x in ("--exclude", f"/{_glob_escape(f)}/**")]
+        try:
+            lr = subprocess.run([self.settings.rclone_bin, "--config", str(self.cfg), "lsjson", "-R", "--files-only", "--hash",
+                                 "--hash-type", "quickxor", "--no-mimetype", *excludes, remote(r["source"])],
+                                capture_output=True, text=True, timeout=3 * 3600)
+        except FileNotFoundError:
+            raise Problem("rclone is not installed in this container (rebuild the image)") from None
+        except subprocess.TimeoutExpired:
+            raise Problem("listing OneDrive took over 3 hours") from None
+        if lr.returncode != 0:
+            bad = failed_folders(lr.stderr)
+            if not bad or "" in bad:
+                raise Problem(f"OneDrive could not be listed: {_rclone_error(lr.stderr)}")
+            self.set(unreadable=json.dumps(bad))
+            for f in bad:
+                self.note(f"OneDrive refused to list the folder {f!r}", logging.WARNING, step=False)
+            raise Problem(
+                f"OneDrive would not let rclone read {len(bad)} folder{'s' if len(bad) != 1 else ''}: "
+                + ", ".join(f"“{f}”" for f in bad[:10]) + (" and more" if len(bad) > 10 else "")
+                + ". These are often shortcuts to folders someone shared with you that were since removed or "
+                  "unshared. Choose 'Leave these folders out' to go on without them, or fix them in OneDrive and resume")
+        self.set(unreadable="[]")
+        out = lr.stdout
+        if not r["source"]:
             self.note("the Personal Vault is left out (OneDrive keeps it locked to apps)", step=False)
+        for f in skip:
+            self.note(f"left out as asked: {f}", step=False)
         files = []
         for f in json.loads(out):
             if f["Name"].lower() in JUNK or f["Name"].startswith("~$"):
@@ -736,6 +785,11 @@ class Importer:
             for _ in range(15):
                 time.sleep(2)
                 self.check()
+
+
+def _glob_escape(path: str) -> str:
+    """A folder name as a literal in an rclone filter."""
+    return re.sub(r"([\\*?\[\]{}])", r"\\\1", path)
 
 
 def _epoch(iso: str) -> float:

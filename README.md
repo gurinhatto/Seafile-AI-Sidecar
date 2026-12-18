@@ -332,6 +332,12 @@ can pause, pause after the current batch, resume, retry or skip failed files, an
 It survives restarts: the worker starts the import again where it stopped. If Seafile does
 not keep the dates, it stops after the first file and asks before going on.
 
+The Personal Vault is always left out (OneDrive keeps it locked to apps). If OneDrive
+refuses to list other folders, which happens with shortcuts to shared folders whose owner
+removed or unshared them ("ObjectHandle is Invalid"), the import pauses before copying
+anything and names those folders. **Leave these folders out** lists OneDrive again without
+them. Nothing is left out without being asked.
+
 Kept: everything inside the files (EXIF and video dates, GPS, camera) byte for byte, and each
 file's modified date. Not carried over: OneDrive albums, its people and tags, and edits saved
 only in OneDrive's photo viewer.

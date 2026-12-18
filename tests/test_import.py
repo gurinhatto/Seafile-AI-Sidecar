@@ -280,3 +280,42 @@ def test_the_personal_vault_is_left_out(setup, conn, seafile):
     assert _run(rid) == 0
     assert not any("Personal Vault" in p for (_, p) in seafile.files)
     assert importer.run_detail(conn, rid)["files"] == 4
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
+def test_folders_onedrive_will_not_list_are_named_and_can_be_left_out(setup, conn, seafile):
+    bad = setup["src"] / "Shared [old]"
+    bad.mkdir()
+    (bad / "IMG_9.jpg").write_bytes(b"x" * 100)
+    bad.chmod(0)
+    try:
+        rid = _start(setup, conn)
+        _run(rid)
+        d = importer.run_detail(conn, rid)
+        assert d["status"] == "paused" and d["unreadable"] == ["Shared [old]"]
+        assert "“Shared [old]”" in d["error"] and not seafile.files
+        importer.run_action(conn, rid, "skip_unreadable", setup["uid"])
+        bad.chmod(0o755)                    # readable now, yet left out as asked
+        assert _run(rid) == 0
+        d = importer.run_detail(conn, rid)
+        assert d["status"] == "done" and d["skip_folders"] == ["Shared [old]"] and d["unreadable"] == []
+        assert d["files"] == 4 and not any("Shared" in p for (_, p) in seafile.files)
+        with pytest.raises(importer.Problem):
+            importer.run_action(conn, rid, "skip_unreadable", setup["uid"])
+    finally:
+        bad.chmod(0o755)
+
+
+def test_a_drive_that_cannot_be_listed_at_all_stops_with_the_reason(setup, conn, seafile):
+    rid = _start(setup, conn)
+    importer._store_config(conn, f"[onedrive]\ntype = alias\nremote = {setup['src'] / 'missing'}\n")
+    _run(rid)
+    d = importer.run_detail(conn, rid)
+    assert d["status"] in ("paused", "error") and d["unreadable"] == [] and "could not be listed" in d["error"]
+
+
+def test_rclone_error_prefers_the_reason_over_the_summary():
+    err = ("2026/12/18 16:19:31 ERROR : Shared/Trip: error listing: couldn't list files: invalidRequest: ObjectHandle is Invalid\n"
+           "2026/12/18 16:19:31 NOTICE: Failed to lsjson with 1 errors: last error was: ...\n")
+    assert importer._rclone_error(err).startswith("Shared/Trip: error listing")
+    assert importer.failed_folders(err) == ["Shared/Trip"]
