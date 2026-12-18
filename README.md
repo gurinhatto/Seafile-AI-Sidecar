@@ -34,6 +34,7 @@ Phone app --HTTPS--> Seafile's Caddy (seafile-caddy)
 | `memories/curator/` | Optional language-model service: its queue, guard (window, CPU, memory, heat) and tasks |
 | `memories/ops.py` | `/health`, backups, alerts |
 | `memories/admin.py`, `admin_actions.py`, `api/routes_admin.py`, `api/admin/` | The admin console: monitoring, queues, photos, stories, tasks |
+| `memories/importer.py` | OneDrive import (rclone download, Seafile API upload), run by the worker |
 | `migrations/` | Alembic migrations (the schema) |
 | `compose.yml`, `Dockerfile` | Deployment next to Seafile 12 Docker (reuses its Caddy) |
 | `deploy/Caddyfile` | Only for a hand-written Caddyfile setup instead of Seafile's caddy-docker-proxy |
@@ -289,6 +290,7 @@ cannot be framed.
 | Story videos | The video queue; retry failed videos, cancel waiting ones |
 | Photos and results | Every photo with its caption, tags and people; open one to see face boxes, CLIP tags, OCR text, the caption with added and rejected tags, its jobs, and run any step again |
 | Upcoming stories | The stories for today and the coming days; hide or show, ask for a new title, rebuild |
+| OneDrive import | Connect OneDrive and move it into a library in batches (see below) |
 | Tasks | Ask the worker to look for new files, rebuild stories, regroup faces, back up, or fetch music now |
 | Model server, API, Users | Models in memory and installed, curator pace; API calls, routes and problems; users and their sign-in state |
 | Settings | The settings the API sees; secrets show only whether they are set |
@@ -297,6 +299,42 @@ Queues show every user's jobs (ids and states). Photos, names, captions, text an
 show only the admin's own account unless `ADMIN_CONTENT_ALL=1`. Running jobs are never
 changed. Running faces again on a photo forgets the people fixes made on it; the page warns
 first. Every action is logged with the admin's user id.
+
+## Moving photos from OneDrive
+
+Admin console → **OneDrive import**. rclone copies from OneDrive to a staging folder on the
+big disk; the worker uploads into your own Seafile library through the Seafile API. Nothing
+is deleted from OneDrive.
+
+1. In `.env`: `IMPORT_PATH=/mnt/hdd/onedrive-import` (the big disk), then recreate the
+   containers. `IMPORT_SAME_DISK=1` (default) when that is Seafile's disk too, and
+   `IMPORT_RESERVE_GB=20` space always left free.
+2. **Connect**: on a computer with a browser, install rclone and run `rclone authorize
+   "onedrive"`; paste what it prints between the arrows into the page. The login is checked
+   with Microsoft and kept encrypted with `MEMORIES_SECRET_KEY`.
+3. **Start**: pick the OneDrive folder, the library (or a new one), the folder inside it,
+   the batch size (100 GB by default), an optional speed limit, and whether to wait for
+   indexing after each batch.
+
+Each batch:
+
+| Step | What happens |
+| --- | --- |
+| Space check | Needs the batch twice (download + Seafile's copy) plus the reserve free; otherwise it pauses and says how much is missing |
+| Download | `rclone copy`, which checks every file against OneDrive's QuickXorHash; then `rclone check` again |
+| Upload | Each file into the library with its OneDrive modified date (`last_modify`); a file already there with the same size is not sent again, one with another size is never replaced |
+| Verify | Reads the library back: every size and every date |
+| Clean up | Deletes the staging copy |
+| Index | Asks for a scan and waits until the photo service has indexed the batch |
+
+The page shows the progress (speed, time left), every batch, failed files and a log, and
+can pause, pause after the current batch, resume, retry or skip failed files, and cancel.
+It survives restarts: the worker starts the import again where it stopped. If Seafile does
+not keep the dates, it stops after the first file and asks before going on.
+
+Kept: everything inside the files (EXIF and video dates, GPS, camera) byte for byte, and each
+file's modified date. Not carried over: OneDrive albums, its people and tags, and edits saved
+only in OneDrive's photo viewer.
 
 ## Operations (Phase 6)
 

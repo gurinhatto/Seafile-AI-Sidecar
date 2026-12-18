@@ -1,6 +1,7 @@
 """Minimal Seafile Web API client (api2).
 
-The service only ever reads from Seafile. Field names follow Seafile 9 to 12;
+The service reads from Seafile; the only writes are the admin's OneDrive import (uploads
+into the admin's own library) and the optional bin purge. Field names follow Seafile 9 to 12;
 where they differ between versions the code falls back gracefully.
 Tokens and passwords are never logged.
 """
@@ -8,6 +9,7 @@ Tokens and passwords are never logged.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -204,6 +206,42 @@ class SeafileClient:
                             f.write(chunk)
         except httpx.HTTPError as e:
             raise SeafileUnavailable(type(e).__name__) from None
+
+    # -- uploads (the OneDrive import) ------------------------------------------------------
+
+    def create_repo(self, name: str) -> str:
+        data = self._json("POST", "/api2/repos/", data={"name": name})
+        return data["repo_id"]
+
+    def upload_link(self, repo_id: str) -> str:
+        link = self._json("GET", f"/api2/repos/{repo_id}/upload-link/", params={"p": "/"})
+        if not isinstance(link, str):
+            raise SeafileError("unexpected upload link response")
+        return link
+
+    def upload_file(self, link: str, local: Path, folder: str, mtime: float) -> dict[str, Any]:
+        """Stream one file into folder (created as needed) with mtime as its modified date.
+        Never replaces: a file of the same name would be stored as 'name (1)'."""
+        rel = folder.strip("/")
+        data = {"parent_dir": "/", "replace": "0",
+                "last_modify": datetime.fromtimestamp(int(mtime), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        if rel:
+            data["relative_path"] = rel
+        url = self.internal_link(link)
+        url += ("&" if "?" in url else "?") + "ret-json=1"
+        try:
+            with local.open("rb") as fh, httpx.Client(timeout=httpx.Timeout(60.0, write=600.0, read=600.0),
+                                                       transport=_default_transport) as c:
+                r = c.post(url, data=data, files={"file": (local.name, fh, "application/octet-stream")},
+                           headers={"Authorization": f"Token {self.token}"} if self.token else {})
+        except httpx.HTTPError as e:
+            raise SeafileUnavailable(type(e).__name__) from None
+        if r.status_code == 401:
+            raise SeafileAuthError("token rejected")
+        if r.status_code >= 400:
+            raise SeafileError(f"upload failed: HTTP {r.status_code}: {r.text[:200]}")
+        out = r.json()
+        return out[0] if isinstance(out, list) else out
 
     def internal_link(self, link: str) -> str:
         if self.public_url and self.base_url != self.public_url and link.startswith(self.public_url):

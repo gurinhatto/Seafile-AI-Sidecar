@@ -8,6 +8,7 @@
   stories        build stories:  stories <user-email> [YYYY-MM-DD]
   recluster      re-cluster faces: recluster <user-email>
   render         render one requested story video: render <story-id> (the worker starts it)
+  import         run one OneDrive import: import <run-id> (the worker starts it)
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ def main(argv: list[str]) -> None:
     cmd = argv[0] if argv else "help"
     from .logs import setup
 
-    setup("worker" if cmd == "render" else cmd if cmd in ("api", "worker", "curator") else "cmd")
+    setup("worker" if cmd == "render" else "import" if cmd == "import" else cmd if cmd in ("api", "worker", "curator") else "cmd")
     if cmd == "api":
         import uvicorn
 
@@ -82,6 +83,10 @@ def main(argv: list[str]) -> None:
 
         conn = connect()
         print(recluster(conn, _user_id(conn, argv[1]), get_settings().face_assign_similarity))
+    elif cmd == "import":
+        from .importer import main as import_main
+
+        sys.exit(import_main(int(argv[1])))
     elif cmd == "render":
         from .config import get_settings
         from .db import connect

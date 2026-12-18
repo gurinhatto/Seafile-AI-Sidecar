@@ -487,7 +487,7 @@ function systemParts(s) {
   if (s.temperature_c !== null) parts.push(meter("Temperature", s.temperature_c, 100, `${Math.round(s.temperature_c)} °C`, 70, 80));
   for (const [label, dk] of Object.entries(s.disks)) {
     if (!dk) continue;
-    const name = { data: "Disk: database and music", cache: "Disk: thumbnails and videos", backups: "Disk: backups" }[label] || label;
+    const name = { data: "Disk: database and music", cache: "Disk: thumbnails and videos", backups: "Disk: backups", import: "Disk: OneDrive import staging" }[label] || label;
     parts.push(meter(name, dk.used_percent, 100, `${Math.round(dk.used_percent)}% used, ${dk.free_gb.toFixed(0)} GB free`,
       s.disk_alert_percent - 10, s.disk_alert_percent));
   }
@@ -967,6 +967,230 @@ VIEWS.users = {
   },
 };
 
+// OneDrive import ---------------------------------------------------------------------------------------
+const RUN_STATE = { planning: ["info", "listing OneDrive"], running: ["info", "running"], paused: ["warning", "paused"],
+  done: ["good", "done"], cancelled: ["neutral", "cancelled"], error: ["critical", "failed"] };
+const BATCH_STATE = { planned: ["neutral", "waiting"], downloading: ["info", "downloading"], uploading: ["info", "uploading"],
+  indexing: ["info", "indexing"], done: ["good", "done"], error: ["critical", "files failed"] };
+// What the admin typed in the forms survives the page's refreshes.
+const importForm = { text: "", source: "", repo: "", newLibrary: "", target: "/OneDrive", batch: "100", bw: "0",
+  onlyMedia: false, waitIndex: true, browsing: false, browsePath: "" };
+let importLibraries = null;
+const folderCache = new Map();   // OneDrive path -> its folders, so refreshes do not ask OneDrive again
+
+function bound(input, key, prop) {
+  const p = prop || (input.type === "checkbox" ? "checked" : "value");
+  input[p] = importForm[key];
+  input.addEventListener(input.type === "checkbox" || input.tagName === "SELECT" ? "change" : "input", () => { importForm[key] = input[p]; });
+  return input;
+}
+
+function runPill(r) {
+  const live = r.status === "running" || r.status === "planning";
+  if (live && r.want === "pause") return pill("warning", "pausing…");
+  if (r.want === "cancel") return pill("critical", "cancelling…");
+  if (r.status === "paused" && r.want === "run") return pill("info", "starting…");
+  const [lvl, word] = RUN_STATE[r.status] || ["neutral", r.status];
+  return pill(lvl, word);
+}
+
+const runAct = (id, action, done, confirmText) => act(done, () => api(`/admin/import/runs/${id}`, { body: { action } }), confirmText);
+
+VIEWS.import = {
+  title: "OneDrive import", auto: true,
+  async load() {
+    const d = await api("/admin/import");
+    const parts = [connectionPanel(d)];
+    if (d.active) parts.push(...activeRun(d.active));
+    else if (d.account) parts.push(await newImportPanel(d));
+    if (d.staging) {
+      const s = d.staging;
+      parts.push(panel("Staging disk", body(
+        meter(s.path, s.total - s.free, s.total, `${bytes(s.free)} free of ${bytes(s.total)}`, 80, 92),
+        el("p", { class: "muted small", text: `A batch is downloaded here, checked, uploaded to Seafile, then deleted. ` +
+          (s.same_disk ? "It is on Seafile's disk, so a batch needs twice its size free" : "It is on another disk than Seafile, so a batch needs its own size free") +
+          `, plus ${bytes(s.reserve)} to spare (IMPORT_RESERVE_GB, IMPORT_SAME_DISK).` }))));
+    } else parts.push(el("div", { class: "banner" }, "The staging folder is missing: set IMPORT_PATH in .env (on the big disk) and recreate the containers."));
+    if (d.runs.length) {
+      parts.push(panel("Imports", flush(table(
+        [{ label: "Id", num: true }, { label: "From OneDrive" }, { label: "To" }, { label: "State" }, { label: "Files", num: true },
+          { label: "Done", num: true }, { label: "Started", num: true }, { label: "Finished", num: true }],
+        d.runs.map((r) => [r.id, r.source || "all of OneDrive", `${r.repo_name}${r.target !== "/" ? r.target : ""}`, runPill(r),
+          num(r.files), r.bytes ? `${bytes(r.done_bytes)} of ${bytes(r.bytes)}` : "–", when(r.created_at), when(r.finished_at)])))));
+    }
+    const active = d.active;
+    $("count-import").textContent = active && ["running", "planning"].includes(active.status) ? "1" : "";
+    return parts;
+  },
+};
+
+function connectionPanel(d) {
+  const a = d.account;
+  if (a) {
+    const parts = [kv([
+      ["Account", a.name || "–"], ["Drive", a.drive_type === "personal" ? "OneDrive (personal)" : `OneDrive for ${a.drive_type}`],
+      ["Connected", when(a.connected_at)],
+    ])];
+    if (a.total) parts.push(meter("OneDrive space used (when connected)", a.used, a.total, `${bytes(a.used)} of ${bytes(a.total)}`));
+    return panel("OneDrive", body(...parts),
+      button("Disconnect", "danger small", () => act("OneDrive disconnected", () => api("/admin/import/onedrive", { method: "DELETE", body: {} }),
+        "Disconnect OneDrive? The stored login is deleted; files already copied stay in Seafile.")));
+  }
+  const text = bound(el("textarea", { rows: "4", class: "paste", placeholder: '{"access_token":"…","token_type":"Bearer","refresh_token":"…","expiry":"…"}',
+    spellcheck: "false", autocomplete: "off" }), "text");
+  return panel("Connect OneDrive", body(
+    el("ol", { class: "steps" },
+      el("li", {}, "On a computer with a browser, install rclone (rclone.org/downloads)."),
+      el("li", {}, "Run ", el("code", { text: 'rclone authorize "onedrive"' }), ", sign in to Microsoft and allow access."),
+      el("li", {}, "Copy what it prints between the arrows (starting with ", el("code", { text: '{"access_token"' }), ") and paste it here.")),
+    text,
+    el("p", { class: "muted small", text: "The login is checked with Microsoft and kept encrypted on the Pi (MEMORIES_SECRET_KEY). It can read your OneDrive; nothing is ever deleted there." }),
+    el("p", {}, button("Connect", "", () => act((r) => `Connected${r.name ? ` to ${r.name}'s OneDrive` : ""}`, async () => {
+      const r = await api("/admin/import/onedrive", { body: { text: importForm.text } });
+      importForm.text = "";
+      return r;
+    })))));
+}
+
+async function newImportPanel(d) {
+  if (!importLibraries) {
+    try { importLibraries = (await api("/admin/import/libraries")).libraries.filter((l) => !l.encrypted); }
+    catch (e) { if (e instanceof SignedOut) throw e; importLibraries = []; }
+  }
+  if (!importForm.repo && importLibraries.length) importForm.repo = importLibraries[0].id;
+  const libSel = bound(select("repo", [...importLibraries.map((l) => [l.id, l.name]), ["new", "New library…"]], importForm.repo), "repo");
+  const newLib = bound(el("input", { placeholder: "Library name", size: "20" }), "newLibrary");
+  const newLibField = el("label", { class: "field" }, "New library", newLib);
+  const sync = () => { newLibField.hidden = libSel.value !== "new"; };
+  libSel.addEventListener("change", sync);
+  sync();
+  const source = el("input", { size: "32", readonly: true, value: importForm.source || "(all of OneDrive)" });
+  const browser = el("div", { class: "browser" });
+  const showBrowser = async (path) => {
+    importForm.browsing = true;
+    importForm.browsePath = path;
+    browser.replaceChildren(el("p", { class: "muted small", text: "Loading folders…" }));
+    try {
+      const r = folderCache.get(path) || await api(`/admin/import/onedrive/folders${qs({ path })}`);
+      folderCache.set(path, r);
+      const crumbs = [["OneDrive", ""]];
+      let acc = "";
+      for (const part of (r.path ? r.path.split("/") : [])) { acc = acc ? `${acc}/${part}` : part; crumbs.push([part, acc]); }
+      browser.replaceChildren(
+        el("div", { class: "crumbs" }, crumbs.map(([name, p], i) => [i ? " / " : "", el("a", { href: "#", onclick: (e) => { e.preventDefault(); showBrowser(p); }, text: name })])),
+        el("ul", { class: "folders" }, r.folders.length ? r.folders.map((f) => el("li", {},
+          el("a", { href: "#", onclick: (e) => { e.preventDefault(); showBrowser(f.path); }, text: f.name })))
+          : el("li", { class: "muted", text: "No folders inside." })),
+        el("p", {}, button(`Use ${r.path ? `“${r.path}”` : "all of OneDrive"}`, "info small", () => {
+          importForm.source = r.path;
+          importForm.browsing = false;
+          source.value = r.path || "(all of OneDrive)";
+          browser.replaceChildren();
+        }), " ", button("Close", "plain small", () => { importForm.browsing = false; browser.replaceChildren(); })));
+    } catch (e) {
+      if (!(e instanceof SignedOut)) browser.replaceChildren(el("p", { class: "error-text", text: `Could not list OneDrive: ${e.message}` }));
+    }
+  };
+  if (importForm.browsing) showBrowser(importForm.browsePath);
+  const target = bound(el("input", { size: "20" }), "target");
+  const batch = bound(el("input", { type: "number", min: "1", max: "2000", step: "1", size: "6" }), "batch");
+  const bw = bound(el("input", { type: "number", min: "0", step: "1", size: "6" }), "bw");
+  const only = bound(el("input", { type: "checkbox" }), "onlyMedia");
+  const wait = bound(el("input", { type: "checkbox" }), "waitIndex");
+  return panel("New import", body(
+    el("div", { class: "filter" },
+      el("label", { class: "field" }, "OneDrive folder", el("span", { class: "toggle" }, source,
+        button("Choose…", "plain small", () => showBrowser(importForm.source)))),
+      el("label", { class: "field" }, "Into library", libSel), newLibField,
+      el("label", { class: "field" }, "Folder in the library", target),
+      el("label", { class: "field" }, "Batch size (GB)", batch),
+      el("label", { class: "field" }, "Speed limit (MB/s, 0 = none)", bw)),
+    browser,
+    el("p", { class: "chips" },
+      el("label", { class: "toggle" }, only, "Only photos and videos (leave the other files in OneDrive)"),
+      el("label", { class: "toggle" }, wait, "Wait until each batch is indexed before the next")),
+    el("p", { class: "muted small", text: "Each batch is downloaded, checked against OneDrive's checksums, uploaded into your library with every file's own date, checked again, then deleted from the staging disk. You can pause, resume or cancel at any time." }),
+    el("p", {}, button("Start import", "", () => act("Import asked: the worker starts it within a few seconds", () => api("/admin/import/runs", { body: {
+      source: importForm.source, repo_id: importForm.repo === "new" ? null : importForm.repo,
+      new_library: importForm.repo === "new" ? importForm.newLibrary : null, target: importForm.target || "/",
+      batch_gb: Number(importForm.batch) || 100, bwlimit_mb: Number(importForm.bw) || 0,
+      only_media: importForm.onlyMedia, wait_index: importForm.waitIndex,
+    } }))))));
+}
+
+function activeRun(r) {
+  const parts = [];
+  const p = r.progress || {};
+  const done = r.done_bytes || 0;
+  const rows = [
+    ["State", runPill(r)],
+    ["From", r.source ? `OneDrive/${r.source}` : "all of OneDrive"],
+    ["To", `${r.repo_name}${r.target !== "/" ? r.target : ""}`],
+    ["Now", r.step || "–"],
+    ["Files", r.files ? `${num(r.files)} files, ${bytes(r.bytes)}, in ${num(r.batches.length)} batches` : "listing…"],
+    ["Options", [`batches of ${bytes(r.batch_bytes)}`, r.only_media ? "photos and videos only" : "every file",
+      r.wait_index ? "waits for indexing" : "does not wait for indexing", r.bwlimit_mb ? `${r.bwlimit_mb} MB/s at most` : null,
+      r.allow_new_dates ? "goes on without dates" : null].filter(Boolean).join(" · ")],
+  ];
+  const meters = [];
+  if (r.bytes) meters.push(meter("All of it", done, r.bytes, `${bytes(done)} of ${bytes(r.bytes)} in Seafile`));
+  if (p.step === "download" && p.total) {
+    meters.push(meter(`Batch ${p.batch}: download`, p.bytes || 0, p.total,
+      `${bytes(p.bytes || 0)} of ${bytes(p.total)}${p.speed ? ` · ${bytes(p.speed)}/s` : ""}${p.eta ? ` · ${dur(p.eta)} left` : ""}`));
+  } else if (p.step === "upload" && p.total_files) {
+    meters.push(meter(`Batch ${p.batch}: upload`, p.files || 0, p.total_files,
+      `${num(p.files)} of ${num(p.total_files)} files${p.speed ? ` · ${bytes(p.speed)}/s` : ""}`));
+  } else if (p.step === "index") {
+    rows.push(["Indexing", `${num(p.waiting)} files of batch ${p.batch} still to index`]);
+  }
+  const actions = [];
+  const live = r.status === "running" || r.status === "planning";
+  if (live && r.want === "run") {
+    actions.push(button("Pause", "warning", () => runAct(r.id, "pause", "Pausing: the current file finishes first")));
+    actions.push(r.pause_after_batch
+      ? button("Keep going after this batch", "plain", () => runAct(r.id, "keep_going", "It keeps going after this batch"))
+      : button("Pause after this batch", "info", () => runAct(r.id, "pause_after_batch", "It pauses when this batch is done")));
+  }
+  if (r.status === "paused" && r.want !== "run") {
+    if (r.error && r.error.includes("did not keep the file's date")) {
+      actions.push(button("Go on without dates", "warning", () => runAct(r.id, "allow_new_dates", "Going on: files without a date inside get the upload day",
+        "Go on even though Seafile does not keep the files' dates? Photos with a date inside the file are not affected.")));
+    }
+    actions.push(button("Resume", "", () => runAct(r.id, "resume", "Resuming: the worker starts it within a few seconds")));
+  }
+  if (r.failed.length && r.status === "paused") {
+    actions.push(button("Retry failed files", "info", () => runAct(r.id, "retry_failed", "The failed files are tried again")));
+    actions.push(button("Skip failed files", "warning", () => runAct(r.id, "skip_failed", "The failed files are left in OneDrive",
+      "Skip the failed files? They stay in OneDrive and are not copied.")));
+  }
+  if (r.want !== "cancel") {
+    actions.push(button("Cancel import", "danger", () => runAct(r.id, "cancel", "Cancelling",
+      "Cancel this import? The staging copy is deleted. Files already in Seafile stay there; OneDrive is untouched.")));
+  }
+  parts.push(panel(`Import ${r.id}`, body(
+    r.error ? el("div", { class: "banner" }, r.error) : null,
+    el("div", { class: "cols" }, kv(rows), el("div", {}, meters)),
+    el("div", { class: "mass flat" }, actions))));
+  parts.push(panel("Batches", flush(table(
+    [{ label: "Batch", num: true }, { label: "Files", num: true }, { label: "Size", num: true }, { label: "State" },
+      { label: "In Seafile", num: true }, { label: "Started", num: true }, { label: "Took", num: true }, { label: "Problem", err: true }],
+    r.batches.map((b) => {
+      const [lvl, word] = BATCH_STATE[b.status] || ["neutral", b.status];
+      return [b.n, num(b.files), bytes(b.bytes), pill(lvl, word), b.status === "planned" ? "" : `${num(b.uploaded)} of ${num(b.files)}`,
+        when(b.started_at), b.finished_at && b.started_at ? dur(b.finished_at - b.started_at) : (b.started_at ? `${dur(nowS() - b.started_at)} so far` : ""),
+        b.error || ""];
+    }), "The batches appear once OneDrive is listed."))));
+  if (r.failed.length) {
+    parts.push(panel(`${num(r.counts.error || 0)} files failed`, flush(table(
+      [{ label: "Batch", num: true }, { label: "File", wrap: true }, { label: "Size", num: true }, { label: "Problem", err: true }],
+      r.failed.map((f) => [f.batch, f.path, bytes(f.size), f.error || ""])))));
+  }
+  parts.push(panel("Log", flush(table([{ label: "When", num: true }, { label: "What", wrap: true }],
+    r.log.map((e) => [when(e.at), e.level === "warning" || e.level === "error" ? el("span", { class: "error-text", text: e.msg }) : e.msg]),
+    "Nothing yet."))));
+  return parts;
+}
+
 // Settings ---------------------------------------------------------------------------------------------
 VIEWS.settings = {
   title: "Settings", auto: false,
@@ -1054,7 +1278,7 @@ function schedule() {
     timer = setTimeout(() => {
       // Never rebuild the page under someone typing in a field or with a menu open.
       const a = document.activeElement;
-      if (a && (a.tagName === "INPUT" && a.type !== "checkbox" || a.tagName === "SELECT") && $("view").contains(a)) { schedule(); return; }
+      if (a && (a.tagName === "INPUT" && a.type !== "checkbox" || a.tagName === "SELECT" || a.tagName === "TEXTAREA") && $("view").contains(a)) { schedule(); return; }
       render(false);
     }, REFRESH_MS);
   }

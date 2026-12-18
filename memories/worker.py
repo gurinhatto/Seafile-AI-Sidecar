@@ -78,6 +78,9 @@ class Worker:
         self.seafile_down_until = 0.0
         self.music_proc: subprocess.Popen | None = None
         self.render_proc: subprocess.Popen | None = None
+        self.import_proc: subprocess.Popen | None = None
+        self.import_run: int | None = None
+        self.import_not_before = 0.0
         self.render_story: str | None = None
         self.render_started = 0.0
         self.progress_last: dict[str, int] | None = None
@@ -556,6 +559,44 @@ class Worker:
             except subprocess.TimeoutExpired:
                 self.render_proc.kill()
 
+    # -- OneDrive import (admin console) ---------------------------------------------------
+
+    def import_step(self) -> None:
+        """Start the import process when a run wants to go on; it runs on its own (one at a
+        time, low priority) and keeps its state in the database."""
+        if self.import_proc is not None:
+            rc = self.import_proc.poll()
+            if rc is None:
+                return
+            if rc:
+                log.warning("OneDrive import %s: its process ended with code %s", self.import_run, rc)
+                self.import_not_before = time.monotonic() + 60   # no tight restart loop
+            self.import_proc, self.import_run = None, None
+            return  # look again at the next pass (the run may have paused itself)
+        if time.monotonic() < self.import_not_before:
+            return
+        row = self.conn.execute(
+            # Every run not yet settled: to go on, to resume, or to carry out a pause or a cancel
+            # (the process records it and ends, also after a worker restart).
+            """SELECT id FROM import_runs WHERE status IN ('planning', 'running', 'paused')
+               AND NOT (status = 'paused' AND want = 'pause') ORDER BY id LIMIT 1""").fetchone()
+        if row is None:
+            return
+        self.import_proc = subprocess.Popen(self.import_command(row["id"]), preexec_fn=lambda: os.nice(10))
+        self.import_run = row["id"]
+        log.info("OneDrive import %s: process started", row["id"])
+
+    def import_command(self, run_id: int) -> list[str]:
+        return [sys.executable, "-m", "memories", "import", str(run_id)]
+
+    def stop_import(self) -> None:
+        if self.import_proc is not None and self.import_proc.poll() is None:
+            self.import_proc.terminate()  # it stops rclone and resumes at the next start
+            try:
+                self.import_proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                self.import_proc.kill()
+
     # -- main loop ----------------------------------------------------------------------
 
     def run(self) -> None:
@@ -593,6 +634,10 @@ class Worker:
                 self.render_step()  # not counted as work done: the other steps keep their pace
             except Exception:
                 log.exception("story video step failed")
+            try:
+                self.import_step()
+            except Exception:
+                log.exception("OneDrive import step failed")
             if not did and is_idle(self.settings.idle_load_threshold):
                 did = self.doc_text_step()
             self.nightly_if_due()
@@ -614,6 +659,7 @@ class Worker:
                     time.sleep(0.5)
         self.stop_music()
         self.stop_render()
+        self.stop_import()
         log.info("worker stopped")
 
 

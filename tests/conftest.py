@@ -27,6 +27,8 @@ class FakeSeafile:
     files: dict[tuple[str, str], FakeFile] = field(default_factory=dict)  # (repo_id, path) -> file
     down: bool = False
     calls: list[str] = field(default_factory=list)
+    keep_upload_dates: bool = True    # Seafile honours last_modify on uploads
+    uploads: int = 0
 
     def add_user(self, username: str, password: str, email: str, otp: str | None = None) -> str:
         self.accounts[username] = {"password": password, "email": email, "otp": otp}
@@ -60,6 +62,8 @@ class FakeSeafile:
             if acc["otp"] and request.headers.get("X-SEAFILE-OTP") != acc["otp"]:
                 return httpx.Response(400, json={"non_field_errors": ["otp"]}, headers={"X-Seafile-OTP": "required"})
             return httpx.Response(200, json={"token": f"tok-{acc['email']}"})
+        if path.startswith("/seafhttp/upload-api/"):
+            return self._upload(request, path[len("/seafhttp/upload-api/"):])
         if path.startswith("/seafhttp/files/"):
             repo_id, _, fpath = path[len("/seafhttp/files/"):].partition("/")
             f = self.files.get((repo_id, "/" + fpath))
@@ -70,6 +74,11 @@ class FakeSeafile:
             return httpx.Response(401, json={"detail": "Invalid token"})
         if path == "/api2/account/info/":
             return httpx.Response(200, json={"email": email, "name": email.split("@")[0]})
+        if path == "/api2/repos/" and request.method == "POST":
+            name = parse_qs(request.content.decode())["name"][0]
+            rid = f"repo-{len(self.repos[email]) + 1}-{name}"
+            self.add_repo(email, rid, name)
+            return httpx.Response(200, json={"repo_id": rid, "repo_name": name})
         if path == "/api2/repos/":
             return httpx.Response(200, json=self.repos.get(email, []))
         if path.startswith("/api2/repos/"):
@@ -95,13 +104,53 @@ class FakeSeafile:
                         del self.files[(repo_id, fp)]
                     return httpx.Response(200, json="success")
                 names = {u.split("/", 1)[0]: ("dir" if "/" in u else "file") for u in under}
-                return httpx.Response(200, json=[{"type": t, "name": n} for n, t in sorted(names.items())])
+                out = []
+                for n, t in sorted(names.items()):
+                    f = self.files.get((repo_id, f"{base}/{n}"))
+                    out.append({"type": t, "name": n} | ({"size": len(f.data), "mtime": f.mtime} if t == "file" and f else {}))
+                return httpx.Response(200, json=out)
+            if path.endswith("/upload-link/"):
+                return httpx.Response(200, content=json.dumps(f"http://seafile.test/seafhttp/upload-api/{repo_id}"))
             if path.endswith("/file/"):
                 fp = q["p"]
                 if (repo_id, fp) not in self.files:
                     return httpx.Response(404, json={"error_msg": "File not found"})
                 return httpx.Response(200, content=json.dumps(f"http://seafile.test/seafhttp/files/{repo_id}{fp}"))
         return httpx.Response(404)
+
+
+    def _upload(self, request: httpx.Request, repo_id: str) -> httpx.Response:
+        """Seafile's upload-api: multipart with parent_dir, relative_path, replace, last_modify, file."""
+        import re
+        import time
+        from datetime import datetime
+
+        body = request.read()
+        boundary = request.headers["content-type"].split("boundary=", 1)[1].strip('"').encode()
+        fields, name, data = {}, None, b""
+        for part in body.split(b"--" + boundary)[1:-1]:
+            head, _, value = part.lstrip(b"\r\n").partition(b"\r\n\r\n")
+            value = value[:-2] if value.endswith(b"\r\n") else value
+            disp = head.decode("utf-8")
+            key = re.search(r'name="([^"]*)"', disp).group(1)
+            fname = re.search(r'filename="([^"]*)"', disp)
+            if fname:
+                name, data = fname.group(1), value
+            else:
+                fields[key] = value.decode("utf-8")
+        folder = "/" + "/".join(p for p in (fields.get("parent_dir", "/").strip("/"), fields.get("relative_path", "").strip("/")) if p)
+        path = f"{folder.rstrip('/')}/{name}"
+        stem, dot, ext = name.rpartition(".")
+        k = 1
+        while (repo_id, path) in self.files and fields.get("replace") != "1":
+            path = f"{folder.rstrip('/')}/{stem} ({k}).{ext}" if dot else f"{folder.rstrip('/')}/{name} ({k})"
+            k += 1
+        lm = fields.get("last_modify")
+        mtime = (int(datetime.fromisoformat(lm.replace("Z", "+00:00")).timestamp()) if lm and self.keep_upload_dates
+                 else int(time.time()))
+        self.files[(repo_id, path)] = FakeFile(data, mtime)
+        self.uploads += 1
+        return httpx.Response(200, json=[{"name": path.rsplit("/", 1)[1], "id": "x", "size": len(data)}])
 
 
 def jpeg_bytes(color=(200, 100, 50), size=(640, 480), noise_seed: int | None = None) -> bytes:

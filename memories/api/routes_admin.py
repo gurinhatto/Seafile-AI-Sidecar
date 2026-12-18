@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from .. import admin
 from .. import admin_actions as acts
+from .. import importer
 from ..auth import CurrentUser, current_user, get_db
 from ..config import get_settings
 from ..seafile import SeafileClient
@@ -95,6 +96,8 @@ def _answers():
     except acts.NotFound as e:
         raise HTTPException(404, str(e)) from None
     except acts.Invalid as e:
+        raise HTTPException(400, str(e)) from None
+    except importer.Problem as e:
         raise HTTPException(400, str(e)) from None
 
 
@@ -237,6 +240,81 @@ def add_task(body: TaskBody, user: CurrentUser = Depends(admin_user), conn: sqli
 @router.get("/admin/settings")
 def settings(user: CurrentUser = Depends(admin_user)):
     return {"settings": acts.settings_view(get_settings())}
+
+
+# -- OneDrive import -------------------------------------------------------------------------------
+
+
+@router.get("/admin/import")
+def import_overview(user: CurrentUser = Depends(admin_user), conn: sqlite3.Connection = Depends(get_db)):
+    active = importer.active_run(conn)
+    return {"account": importer.account(conn), "staging": importer.staging_disk(get_settings()),
+            "active": importer.run_detail(conn, active["id"]) if active else None, "runs": importer.runs(conn)}
+
+
+class OneDriveLogin(BaseModel):
+    text: str
+
+
+@router.post("/admin/import/onedrive")
+def import_connect(body: OneDriveLogin, user: CurrentUser = Depends(admin_user), conn: sqlite3.Connection = Depends(get_db)):
+    with _answers():
+        return importer.connect_onedrive(conn, body.text)
+
+
+@router.delete("/admin/import/onedrive")
+def import_disconnect(user: CurrentUser = Depends(admin_user), conn: sqlite3.Connection = Depends(get_db)):
+    with _answers():
+        importer.disconnect_onedrive(conn)
+    return {"ok": True}
+
+
+@router.get("/admin/import/onedrive/folders")
+def import_folders(path: str = "", user: CurrentUser = Depends(admin_user), conn: sqlite3.Connection = Depends(get_db)):
+    with _answers():
+        return {"path": path.strip("/"), "folders": importer.folders(conn, path)}
+
+
+@router.get("/admin/import/libraries")
+def import_libraries(user: CurrentUser = Depends(admin_user), conn: sqlite3.Connection = Depends(get_db)):
+    with _answers():
+        return {"libraries": importer.libraries(conn, user.id)}
+
+
+class ImportBody(BaseModel):
+    source: str = ""
+    repo_id: str | None = None
+    new_library: str | None = None
+    target: str = "/"
+    batch_gb: float = 100
+    only_media: bool = False
+    wait_index: bool = True
+    bwlimit_mb: int = 0
+
+
+@router.post("/admin/import/runs")
+def import_start(body: ImportBody, user: CurrentUser = Depends(admin_user), conn: sqlite3.Connection = Depends(get_db)):
+    with _answers():
+        return {"id": importer.create_run(conn, user.id, body.source, body.repo_id, body.new_library, body.target,
+                                          body.batch_gb, body.only_media, body.wait_index, body.bwlimit_mb)}
+
+
+@router.get("/admin/import/runs/{run_id}")
+def import_run(run_id: int, user: CurrentUser = Depends(admin_user), conn: sqlite3.Connection = Depends(get_db)):
+    with _answers():
+        return importer.run_detail(conn, run_id)
+
+
+class ImportAction(BaseModel):
+    action: str
+
+
+@router.post("/admin/import/runs/{run_id}")
+def import_action(run_id: int, body: ImportAction, user: CurrentUser = Depends(admin_user),
+                  conn: sqlite3.Connection = Depends(get_db)):
+    with _answers():
+        importer.run_action(conn, run_id, body.action, user.id)
+    return {"ok": True}
 
 
 # -- the page ------------------------------------------------------------------------------------

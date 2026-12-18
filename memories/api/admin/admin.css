@@ -250,3 +250,16 @@ summary { cursor: pointer; color: var(--text-2); font-size: 12px; }
   .chart .bar, .meter .fill { fill: CanvasText; background: CanvasText; }
   .pill .icon { border: 1px solid CanvasText; }
 }
+
+/* OneDrive import */
+textarea.paste { width: 100%; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 8px; border-radius: 3px;
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--text); resize: vertical; }
+ol.steps { margin: 0 0 10px; padding-left: 20px; }
+ol.steps li { margin: 3px 0; }
+.browser:not(:empty) { border: 1px solid var(--line); border-radius: 3px; padding: 8px 12px; margin-bottom: 10px; background: var(--surface); }
+.browser .crumbs { margin-bottom: 6px; font-weight: 600; }
+.browser ul.folders { list-style: none; margin: 0; padding: 0; columns: 3 220px; }
+.browser ul.folders li { padding: 2px 0; break-inside: avoid; }
+.mass.flat { position: static; border: 0; background: none; padding: 10px 0 0; }
+.browser ul.folders a::before { content: ""; display: inline-block; width: 13px; height: 9px; margin-right: 7px; border-radius: 1px 3px 2px 2px;
+  background: var(--warning); vertical-align: 0; }

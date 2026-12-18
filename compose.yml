@@ -27,6 +27,7 @@ x-memories: &memories
     - ${MEMORIES_DIR:-.}/cache:/opt/memories/cache
     - ${MEMORIES_DIR:-.}/models:/opt/memories/models:ro
     - ${BACKUP_PATH:-./backup}:/backup   # another disk than MEMORIES_DIR
+    - ${IMPORT_PATH:-./import}:/import   # OneDrive import: one batch at a time, on the big disk
   networks:
     - seafile-net
   logging: *logging

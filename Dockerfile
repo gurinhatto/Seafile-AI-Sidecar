@@ -11,6 +11,25 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends libimage-exiftool-perl ffmpeg sqlite3 tini \
  && rm -rf /var/lib/apt/lists/*
 
+# rclone for the OneDrive import: the official build, checked against pinned checksums
+# (Debian's package is too old to compute OneDrive's QuickXorHash on local files).
+ARG RCLONE_VERSION=1.76.1
+ARG TARGETARCH
+RUN set -eu; arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in \
+      arm64) sum=3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698 ;; \
+      amd64) sum=76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31 ;; \
+      *) echo "no rclone checksum for $arch" >&2; exit 1 ;; \
+    esac; \
+    zip="rclone-v${RCLONE_VERSION}-linux-${arch}.zip"; \
+    python -c "import urllib.request,sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" \
+      "https://downloads.rclone.org/v${RCLONE_VERSION}/${zip}" "/tmp/${zip}"; \
+    echo "${sum}  /tmp/${zip}" | sha256sum -c -; \
+    python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[2], '/tmp')" \
+      "/tmp/${zip}" "rclone-v${RCLONE_VERSION}-linux-${arch}/rclone"; \
+    install -m 755 "/tmp/rclone-v${RCLONE_VERSION}-linux-${arch}/rclone" /usr/local/bin/rclone; \
+    rm -rf /tmp/rclone-*; rclone version | head -1
+
 WORKDIR /app
 COPY requirements.txt .
 # The base image's pip lags behind its security fixes.
@@ -22,8 +41,8 @@ COPY migrations ./migrations
 COPY memories ./memories
 
 RUN useradd --uid 1000 --create-home memories \
- && mkdir -p /opt/memories/data /opt/memories/cache /opt/memories/models /backup \
- && chown -R memories /opt/memories /backup
+ && mkdir -p /opt/memories/data /opt/memories/cache /opt/memories/models /backup /import \
+ && chown -R memories /opt/memories /backup /import
 USER memories
 
 EXPOSE 8000

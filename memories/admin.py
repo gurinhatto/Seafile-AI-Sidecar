@@ -54,7 +54,8 @@ def _uptime_seconds() -> int | None:
 
 def system(settings: Settings, seafile_ok: bool | None) -> dict[str, Any]:
     disks = {}
-    for label, path in (("data", settings.data_dir), ("cache", settings.cache_dir), ("backups", settings.backup_dir)):
+    for label, path in (("data", settings.data_dir), ("cache", settings.cache_dir), ("backups", settings.backup_dir),
+                        ("import", settings.import_dir)):
         try:
             disks[label] = disk(path)
         except OSError:

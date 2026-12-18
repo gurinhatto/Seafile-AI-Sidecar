@@ -84,6 +84,13 @@ class Settings:
     music_max_per_style: int = field(default_factory=lambda: _int("MUSIC_MAX_PER_STYLE", 10))
     min_free_disk_gb: float = field(default_factory=lambda: _float("MIN_FREE_DISK_GB", 2.0))
     disk_alert_percent: float = field(default_factory=lambda: _float("DISK_ALERT_PERCENT", 85.0))
+    # OneDrive import (admin console): one batch is staged here before it goes into Seafile.
+    # Put it on the big disk (IMPORT_PATH in compose.yml).
+    import_dir: Path = field(default_factory=lambda: Path(_env("IMPORT_DIR", "/import")))  # type: ignore[arg-type]
+    import_reserve_gb: float = field(default_factory=lambda: _float("IMPORT_RESERVE_GB", 20.0))
+    # 1: the staging folder is on Seafile's disk, so a batch needs twice its size free there.
+    import_same_disk: bool = field(default_factory=lambda: _bool("IMPORT_SAME_DISK", True))
+    rclone_bin: str = field(default_factory=lambda: _env("RCLONE_BIN", "rclone") or "rclone")
     alert_webhook_url: str | None = field(default_factory=lambda: _env("ALERT_WEBHOOK_URL"))
 
     # AI (Phase 3). Each model is optional: if its file is missing the stage is skipped.
